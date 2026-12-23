@@ -48,19 +48,42 @@ struct ImportReviewSheet: View {
                     .textSelection(.enabled)
             }
 
+            if session.items.contains(where: { $0.status == .applying }) {
+                ProgressView(value: 0)
+                    .progressViewStyle(.linear)
+            }
+
             HStack {
+                if session.isApplying {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在放入文件…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+
                 Button("取消", role: .cancel) {
                     cancel()
                 }
                 .keyboardShortcut(.cancelAction)
+                .disabled(session.isApplying)
 
                 Spacer()
 
-                Button("放入库") {
-                    confirm()
+                if hasFailures {
+                    Button("重试失败项") {
+                        retryFailed()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(session.isApplying)
+                } else {
+                    Button("放入库") {
+                        confirm()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(session.isApplying)
                 }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
             }
         }
         .padding(20)
@@ -71,6 +94,14 @@ struct ImportReviewSheet: View {
         }
         .onChange(of: session.items.map(\.id)) { _, _ in
             applySuggestedTitle()
+        }
+        .interactiveDismissDisabled(session.isApplying)
+    }
+
+    private var hasFailures: Bool {
+        session.items.contains { item in
+            if case .failed = item.status { return true }
+            return false
         }
     }
 
@@ -186,6 +217,20 @@ struct ImportReviewSheet: View {
                         .textSelection(.enabled)
                 }
 
+                if let recognition = item.recognition {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Image(systemName: recognition.isContentBased ? "wand.and.stars" : "sparkles")
+                            .font(.caption)
+                            .foregroundStyle(.blue)
+                        Text("智能识别 · \(recognition.reason)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    .help("置信度：\(recognition.confidenceTitle)。识别结果可在右侧更改；拖到指定栏目时以你指定的栏目为准。")
+                }
+
                 if let description = item.duplicateDescription {
                     Text(description)
                         .font(.callout.weight(.semibold))
@@ -199,6 +244,8 @@ struct ImportReviewSheet: View {
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(.orange)
                 }
+
+                statusLine(item)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -210,9 +257,11 @@ struct ImportReviewSheet: View {
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
+                .disabled(session.isApplying || item.status.isDone)
 
                 if hasDuplicate {
                     duplicateActions(id: item.id, skipped: item.skipped)
+                        .disabled(session.isApplying || item.status.isDone)
                 }
             }
             .controlSize(.small)
@@ -227,6 +276,32 @@ struct ImportReviewSheet: View {
                 .strokeBorder(rowBorder(hasDuplicate: hasDuplicate, item: item), lineWidth: 1)
         )
         .opacity(item.skipped ? 0.45 : 1)
+    }
+
+    @ViewBuilder
+    private func statusLine(_ item: ImportSession.Item) -> some View {
+        switch item.status {
+        case .pending:
+            EmptyView()
+        case .applying:
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("正在放入…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .done:
+            Label("已放入", systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+        case .failed(let message):
+            Label("失败：\(message)", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
     }
 
     @ViewBuilder
@@ -264,6 +339,7 @@ struct ImportReviewSheet: View {
     }
 
     private func confirm() {
+        guard !session.isApplying else { return }
         confirmationError = nil
         session.errorMessage = nil
 
@@ -322,7 +398,19 @@ struct ImportReviewSheet: View {
         }
     }
 
+    private func retryFailed() {
+        guard !session.isApplying else { return }
+        confirmationError = nil
+        Task {
+            await session.retryFailed(store: store)
+            if session.items.isEmpty {
+                dismiss()
+            }
+        }
+    }
+
     private func cancel() {
+        guard !session.isApplying else { return }
         session.cancel()
         dismiss()
     }

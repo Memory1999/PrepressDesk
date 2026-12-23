@@ -210,6 +210,52 @@ struct ProcessPlan: Codable, Equatable {
         return count
     }
 
+    /// 工艺总结的一行：例如「小盒+350G单铜+哑膜+局部UV+击凸」。
+    /// 每个子规格一行；未设置子规格时只有一行通用总结。
+    struct SummaryLine: Identifiable, Equatable {
+        let id: String
+        /// 行首名称：子规格行是规格名，通用行是盒型（可为空）。
+        let heading: String
+        /// 子规格名；通用行为空字符串。
+        let style: String
+        let paper: String
+        let finishing: [String]
+
+        var tokens: [String] {
+            ([heading, paper] + finishing).filter { !$0.isEmpty }
+        }
+
+        var text: String {
+            tokens.joined(separator: "+")
+        }
+    }
+
+    var summaryLines: [SummaryLine] {
+        var names: [String] = []
+        for item in paperItems where !item.style.isEmpty && item.style != "通用" {
+            if !names.contains(item.style) { names.append(item.style) }
+        }
+        for key in finishingByStyle.keys.sorted() where !key.isEmpty && key != "通用" {
+            if !names.contains(key) { names.append(key) }
+        }
+        let universalPaper = paperItems.first(where: { $0.style == "通用" })?.paper ?? paper
+        if names.isEmpty {
+            return [SummaryLine(
+                id: "__universal__", heading: boxType, style: "",
+                paper: universalPaper, finishing: finishing
+            )]
+        }
+        return names.map { style in
+            let ownPaper = paperItems.first(where: { $0.style == style })?.paper ?? ""
+            let effectivePaper = ownPaper.isEmpty ? universalPaper : ownPaper
+            let effectiveFinishing = finishingByStyle[style] ?? finishing
+            return SummaryLine(
+                id: style, heading: style, style: style,
+                paper: effectivePaper, finishing: effectiveFinishing
+            )
+        }
+    }
+
     var searchText: String {
         var parts = [boxType, paper, note]
         parts.append(contentsOf: paperItems.flatMap { [$0.style, $0.paper] })
@@ -269,6 +315,44 @@ struct JobAsset: Codable, Identifiable, Equatable {
     var isDuplicate: Bool
     var duplicateOfJobID: UUID?
     var duplicateOfAssetID: UUID?
+    /// Disk modification time captured when the asset was last hashed. When Finder
+    /// replaces a same-named file, resync compares this and byteCount to decide
+    /// whether the hash and preflight cache must be recomputed.
+    var fileModifiedAt: Date?
+}
+
+/// One manual confirmation on a preflight checklist row, persisted with the job.
+struct PreflightConfirmation: Codable, Identifiable, Equatable {
+    var id: UUID
+    var assetID: UUID
+    var rule: String
+    var note: String
+    var confirmedAt: Date
+
+    init(id: UUID = UUID(), assetID: UUID, rule: String, note: String = "", confirmedAt: Date = Date()) {
+        self.id = id
+        self.assetID = assetID
+        self.rule = rule
+        self.note = note
+        self.confirmedAt = confirmedAt
+    }
+}
+
+/// Client review status for the exported review pack (本地回传闭环，不自建服务端).
+enum ClientReviewStatus: String, Codable, CaseIterable {
+    case none
+    case sent
+    case approved
+    case changesRequested
+
+    var title: String {
+        switch self {
+        case .none: return "未发送"
+        case .sent: return "已发客户待确认"
+        case .approved: return "客户已确认"
+        case .changesRequested: return "客户要求修改"
+        }
+    }
 }
 
 struct Job: Codable, Identifiable, Equatable {
@@ -305,6 +389,12 @@ struct Job: Codable, Identifiable, Equatable {
     var manualOrder: Int
     /// Nil when the user has not marked the job done, including job.json files that predate this field.
     var completedAt: Date?
+    /// Manual preflight checklist confirmations (assetID + rule).
+    var preflightConfirmations: [PreflightConfirmation]
+    /// Client review status: none / sent / approved / changesRequested.
+    var clientReviewStatus: ClientReviewStatus
+    var clientReviewUpdatedAt: Date?
+    var clientReviewNote: String
 
     init(
         id: UUID,
@@ -330,7 +420,11 @@ struct Job: Codable, Identifiable, Equatable {
         processPlan: ProcessPlan = ProcessPlan(),
         modifiedAt: Date? = nil,
         manualOrder: Int = 0,
-        completedAt: Date? = nil
+        completedAt: Date? = nil,
+        preflightConfirmations: [PreflightConfirmation] = [],
+        clientReviewStatus: ClientReviewStatus = .none,
+        clientReviewUpdatedAt: Date? = nil,
+        clientReviewNote: String = ""
     ) {
         self.id = id
         self.customer = customer
@@ -356,6 +450,10 @@ struct Job: Codable, Identifiable, Equatable {
         self.modifiedAt = modifiedAt ?? createdAt
         self.manualOrder = manualOrder
         self.completedAt = completedAt
+        self.preflightConfirmations = preflightConfirmations
+        self.clientReviewStatus = clientReviewStatus
+        self.clientReviewUpdatedAt = clientReviewUpdatedAt
+        self.clientReviewNote = clientReviewNote
     }
 
     init(from decoder: Decoder) throws {
@@ -396,6 +494,10 @@ struct Job: Codable, Identifiable, Equatable {
         modifiedAt = try container.decodeIfPresent(Date.self, forKey: .modifiedAt) ?? createdAt
         manualOrder = try container.decodeIfPresent(Int.self, forKey: .manualOrder) ?? 0
         completedAt = try container.decodeIfPresent(Date.self, forKey: .completedAt)
+        preflightConfirmations = try container.decodeIfPresent([PreflightConfirmation].self, forKey: .preflightConfirmations) ?? []
+        clientReviewStatus = try container.decodeIfPresent(ClientReviewStatus.self, forKey: .clientReviewStatus) ?? .none
+        clientReviewUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .clientReviewUpdatedAt)
+        clientReviewNote = try container.decodeIfPresent(String.self, forKey: .clientReviewNote) ?? ""
     }
 
     func encode(to encoder: Encoder) throws {
@@ -424,6 +526,10 @@ struct Job: Codable, Identifiable, Equatable {
         try container.encode(modifiedAt, forKey: .modifiedAt)
         try container.encode(manualOrder, forKey: .manualOrder)
         try container.encodeIfPresent(completedAt, forKey: .completedAt)
+        try container.encode(preflightConfirmations, forKey: .preflightConfirmations)
+        try container.encode(clientReviewStatus, forKey: .clientReviewStatus)
+        try container.encodeIfPresent(clientReviewUpdatedAt, forKey: .clientReviewUpdatedAt)
+        try container.encode(clientReviewNote, forKey: .clientReviewNote)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -432,6 +538,7 @@ struct Job: Codable, Identifiable, Equatable {
         case waiveDieLine, waiveProcess
         case clientSentAt, clientNote, colleagueSentAt, colleagueNote
         case links, assets, communications, processPlan, modifiedAt, manualOrder, completedAt
+        case preflightConfirmations, clientReviewStatus, clientReviewUpdatedAt, clientReviewNote
     }
 
     /// File gaps are hints. Work-order files and links are never gaps. Send-back fields are ignored.
@@ -454,6 +561,58 @@ struct Job: Codable, Identifiable, Equatable {
             result.append(.output)
         }
         return result
+    }
+}
+
+extension Job {
+    /// 字段级三方合并：本窗口改过的字段以本窗口为准，没改过的字段保留库里最新值，
+    /// 避免两个窗口/后台导入/人工确认互相覆盖整份 job.json。
+    static func merged(base: Job, mine: Job, theirs: Job) -> Job {
+        func pick<T: Equatable>(_ mine: T, _ base: T, _ theirs: T) -> T {
+            mine == base ? theirs : mine
+        }
+        var result = mine
+        result.customer = pick(mine.customer, base.customer, theirs.customer)
+        result.orderNumber = pick(mine.orderNumber, base.orderNumber, theirs.orderNumber)
+        result.title = pick(mine.title, base.title, theirs.title)
+        result.dueDate = pick(mine.dueDate, base.dueDate, theirs.dueDate)
+        result.note = pick(mine.note, base.note, theirs.note)
+        result.quantity = pick(mine.quantity, base.quantity, theirs.quantity)
+        result.material = pick(mine.material, base.material, theirs.material)
+        result.isRush = pick(mine.isRush, base.isRush, theirs.isRush)
+        result.waiveDieLine = pick(mine.waiveDieLine, base.waiveDieLine, theirs.waiveDieLine)
+        result.waiveProcess = pick(mine.waiveProcess, base.waiveProcess, theirs.waiveProcess)
+        result.links = pick(mine.links, base.links, theirs.links)
+        result.assets = pick(mine.assets, base.assets, theirs.assets)
+        result.communications = pick(mine.communications, base.communications, theirs.communications)
+        result.processPlan = pick(mine.processPlan, base.processPlan, theirs.processPlan)
+        result.manualOrder = pick(mine.manualOrder, base.manualOrder, theirs.manualOrder)
+        result.completedAt = pick(mine.completedAt, base.completedAt, theirs.completedAt)
+        result.preflightConfirmations = pick(mine.preflightConfirmations, base.preflightConfirmations, theirs.preflightConfirmations)
+        result.clientReviewStatus = pick(mine.clientReviewStatus, base.clientReviewStatus, theirs.clientReviewStatus)
+        result.clientReviewUpdatedAt = pick(mine.clientReviewUpdatedAt, base.clientReviewUpdatedAt, theirs.clientReviewUpdatedAt)
+        result.clientReviewNote = pick(mine.clientReviewNote, base.clientReviewNote, theirs.clientReviewNote)
+        result.relativePath = theirs.relativePath
+        result.modifiedAt = theirs.modifiedAt
+        return result
+    }
+
+    /// 同一字段在两个窗口里都被改成不同值，返回中文字段名用于提示。
+    static func conflictingFields(base: Job, mine: Job, theirs: Job) -> [String] {
+        var fields: [String] = []
+        func check<T: Equatable>(_ name: String, _ mine: T, _ base: T, _ theirs: T) {
+            if mine != base && theirs != base && mine != theirs {
+                fields.append(name)
+            }
+        }
+        check("客户", mine.customer, base.customer, theirs.customer)
+        check("单号", mine.orderNumber, base.orderNumber, theirs.orderNumber)
+        check("标题", mine.title, base.title, theirs.title)
+        check("交期", mine.dueDate, base.dueDate, theirs.dueDate)
+        check("数量", mine.quantity, base.quantity, theirs.quantity)
+        check("材质", mine.material, base.material, theirs.material)
+        check("备注", mine.note, base.note, theirs.note)
+        return fields
     }
 }
 

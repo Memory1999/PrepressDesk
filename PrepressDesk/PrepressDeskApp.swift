@@ -158,13 +158,17 @@ private struct PrepressCommands: Commands {
             Button("扫描磁盘更新") {
                 Task { await store.resyncFromDiskInBackground() }
             }
+            .keyboardShortcut("r", modifiers: [.command, .option])
+            .disabled(store.libraryURL == nil)
             Button("撤销移除文件") {
-                try? store.undoLastRemoval()
+                do {
+                    try store.undoLastRemoval()
+                } catch {
+                    store.loadError = "撤销失败：\(error.localizedDescription)"
+                }
             }
             .keyboardShortcut("z", modifiers: .command)
             .disabled(!store.canUndoRemoval)
-            .keyboardShortcut("r", modifiers: [.command, .option])
-            .disabled(store.libraryURL == nil)
         }
     }
 }

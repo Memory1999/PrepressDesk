@@ -1,17 +1,17 @@
 import SwiftUI
+import AppKit
 
 /// Runs PDF preflight on the PDF assets of a job and lists the findings.
-/// Results are computed off the main thread and cached per file hash + spec.
+/// Results are keyed by content hash + spec fingerprint + checks fingerprint
+/// (see `PDFPreflight.cacheKey`), so changing the customer spec or checks
+/// recomputes automatically while a rename never loses cached results.
 struct PreflightPane: View {
     let jobID: UUID
     @EnvironmentObject private var store: LibraryStore
 
-    @State private var results: [(asset: JobAsset, issues: [PreflightIssue])] = []
-    @State private var isChecking = false
-    @State private var spec = PrintSpec.default
     @State private var checks = PreflightChecks.all
-    @State private var customer = ""
-    @State private var checkTask: Task<Void, Never>?
+    @State private var actionError: String?
+    @State private var exportMessage: String?
 
     var body: some View {
         Group {
@@ -25,13 +25,17 @@ struct PreflightPane: View {
         }
         .onChange(of: jobID, initial: true) { _, _ in
             checks = store.preflightChecks
-            run()
+            exportMessage = nil
+            actionError = nil
+            store.refreshPreflight()
         }
-        .onChange(of: assetSignature) { _, _ in run() }
-        .onDisappear { checkTask?.cancel() }
+        .onChange(of: assetSignature) { _, _ in store.refreshPreflight() }
+        .onChange(of: store.preflightChecks) { _, new in
+            if checks != new { checks = new }
+        }
     }
 
-    /// Changes when a PDF is added, removed or renamed, so a rename refreshes the pane.
+    /// Changes when a PDF is added, removed, renamed or its content hash changes.
     private var assetSignature: String {
         guard let job = store.jobs.first(where: { $0.id == jobID }) else { return "" }
         return job.assets
@@ -40,8 +44,15 @@ struct PreflightPane: View {
             .joined(separator: ",")
     }
 
+    private func pdfAssets(_ job: Job) -> [JobAsset] {
+        job.assets.filter { PDFPreflight.isPDF(fileName: $0.fileName) }
+    }
+
     private func content(_ job: Job) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let spec = store.printSpec(for: job.customer)
+        let pdfs = pdfAssets(job)
+        let running = store.isPreflightRunning(for: job)
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("PDF 预检")
@@ -52,11 +63,19 @@ struct PreflightPane: View {
                 }
                 Spacer()
                 Button {
-                    run(force: true)
+                    exportReport(job: job)
+                } label: {
+                    Label("导出清单", systemImage: "square.and.arrow.up")
+                }
+                .disabled(pdfs.isEmpty)
+                .help("导出逐项预检清单（Markdown）")
+                Button {
+                    actionError = nil
+                    store.refreshPreflight(force: true)
                 } label: {
                     Label("重新检查", systemImage: "arrow.clockwise")
                 }
-                .disabled(isChecking)
+                .disabled(running)
             }
 
             DisclosureGroup {
@@ -75,22 +94,30 @@ struct PreflightPane: View {
                 }
                 .padding(.top, 6)
                 .onChange(of: checks) { _, new in
+                    guard new != store.preflightChecks else { return }
                     store.setPreflightChecks(new)
-                    run(force: true)
                 }
             } label: {
                 Label("检查项目（已选 \(checks.selectedCount)/5）", systemImage: "checklist")
                     .font(.subheadline)
             }
 
-            if isChecking {
+            if let message = actionError ?? exportMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(actionError != nil ? .red : .secondary)
+                    .textSelection(.enabled)
+            }
+
+            if running {
                 HStack {
                     ProgressView()
+                        .controlSize(.small)
                     Text("正在检查 PDF…").foregroundStyle(.secondary)
                 }
             }
 
-            if !isChecking && results.isEmpty {
+            if pdfs.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.title2)
@@ -105,8 +132,8 @@ struct PreflightPane: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(results, id: \.asset.id) { entry in
-                            fileCard(entry, job: job)
+                        ForEach(pdfs, id: \.id) { asset in
+                            fileCard(asset, job: job, running: running)
                         }
                     }
                 }
@@ -118,15 +145,13 @@ struct PreflightPane: View {
     }
 
     @ViewBuilder
-    private func fileCard(
-        _ entry: (asset: JobAsset, issues: [PreflightIssue]),
-        job: Job
-    ) -> some View {
+    private func fileCard(_ asset: JobAsset, job: Job, running: Bool) -> some View {
+        let issues = store.preflightIssues(for: asset, customer: job.customer)
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Label {
-                        Text(entry.asset.fileName)
+                        Text(asset.fileName)
                             .font(.body.weight(.medium))
                             .lineLimit(2)
                             .textSelection(.enabled)
@@ -138,7 +163,7 @@ struct PreflightPane: View {
                 }
                 HStack(spacing: 8) {
                     Button {
-                        store.open(jobID: job.id, assetID: entry.asset.id)
+                        store.open(jobID: job.id, assetID: asset.id)
                     } label: {
                         Label("打开原文件", systemImage: "arrow.up.forward.square")
                             .frame(maxWidth: .infinity)
@@ -147,7 +172,7 @@ struct PreflightPane: View {
                     .controlSize(.large)
 
                     Button {
-                        store.reveal(jobID: job.id, assetID: entry.asset.id)
+                        store.reveal(jobID: job.id, assetID: asset.id)
                     } label: {
                         Label("在访达中显示", systemImage: "folder")
                             .frame(maxWidth: .infinity)
@@ -155,35 +180,40 @@ struct PreflightPane: View {
                     .buttonStyle(.bordered)
                     .controlSize(.large)
                 }
-                ForEach(entry.issues) { issue in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: symbol(for: issue.severity))
-                            .foregroundStyle(tint(for: issue.severity))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(issue.title)
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(tint(for: issue.severity))
-                            Text(issue.detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
-                        }
+                if let issues {
+                    if issues.isEmpty {
+                        Label("未发现需要提示的项", systemImage: "checkmark.circle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.green)
                     }
+                    ForEach(issues) { issue in
+                        issueRow(issue, asset: asset, job: job)
+                    }
+                } else if running {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("正在检查…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("尚未检查")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
             .padding(4)
         }
         .contextMenu {
             Button("打开原文件") {
-                store.open(jobID: job.id, assetID: entry.asset.id)
+                store.open(jobID: job.id, assetID: asset.id)
             }
             Button("在访达中显示") {
-                store.reveal(jobID: job.id, assetID: entry.asset.id)
+                store.reveal(jobID: job.id, assetID: asset.id)
             }
             Divider()
             Button("复制路径") {
-                if let url = store.assetURL(asset: entry.asset, job: job) {
+                if let url = store.assetURL(asset: asset, job: job) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(url.path, forType: .string)
                 }
@@ -191,60 +221,116 @@ struct PreflightPane: View {
         }
     }
 
-    private func run(force: Bool = false) {
-        guard let job = store.jobs.first(where: { $0.id == jobID }) else { return }
-        customer = job.customer
-        spec = store.printSpec(for: job.customer)
-        let pdfs = job.assets.filter { PDFPreflight.isPDF(fileName: $0.fileName) }
-        let urls: [(JobAsset, URL)] = pdfs.compactMap { asset -> (JobAsset, URL)? in
-            guard let url = store.storedItemURL(job: job, slot: asset.slot, relativePath: asset.fileName) else { return nil }
-            return (asset, url)
-        }
-        // Reuse the shared cache (by content hash) so a rename never loses results.
-        var cached: [(JobAsset, [PreflightIssue])] = []
-        var missing: [(JobAsset, URL)] = []
-        for (asset, url) in urls {
-            if !force, let issues = store.preflightCache[asset.sha256] {
-                cached.append((asset, issues))
-            } else {
-                missing.append((asset, url))
-            }
-        }
-        checkTask?.cancel()
-        results = cached
-        guard !missing.isEmpty else {
-            isChecking = false
-            return
-        }
-
-        let capturedSpec = spec
-        let capturedChecks = checks
-        isChecking = true
-        checkTask = Task.detached(priority: .utility) {
-            var output: [(String, [PreflightIssue])] = []
-            for (asset, url) in missing {
-                guard !Task.isCancelled else { return }
-                let issues = PDFPreflight.check(file: url, spec: capturedSpec, checks: capturedChecks)
-                output.append((asset.sha256, issues))
-            }
-            let final = output
-            await MainActor.run {
-                guard !Task.isCancelled else { return }
-                var merged = cached
-                for (key, issues) in final {
-                    self.store.preflightCache[key] = issues
-                    if let asset = urls.first(where: { $0.0.sha256 == key })?.0 {
-                        merged.append((asset, issues))
+    @ViewBuilder
+    private func issueRow(_ issue: PreflightIssue, asset: JobAsset, job: Job) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: symbol(for: issue.severity))
+                    .foregroundStyle(tint(for: issue.severity))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(issue.rule.title)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(tint(for: issue.severity).opacity(0.14))
+                            )
+                            .foregroundStyle(tint(for: issue.severity))
+                        Text(issue.title)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(tint(for: issue.severity))
+                        if !issue.pages.isEmpty {
+                            Text(issue.pageSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(issue.detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    if !issue.evidence.isEmpty {
+                        Text("证据：\(issue.evidence)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    if issue.rule.needsReview, issue.severity != .info {
+                        confirmationRow(issue, asset: asset, job: job)
                     }
                 }
-                self.results = merged
-                self.isChecking = false
             }
         }
     }
 
-    private func fileName(_ relative: String) -> String {
-        (relative as NSString).lastPathComponent
+    @ViewBuilder
+    private func confirmationRow(_ issue: PreflightIssue, asset: JobAsset, job: Job) -> some View {
+        let confirmed = store.preflightConfirmation(jobID: job.id, assetID: asset.id, rule: issue.rule) != nil
+        HStack(spacing: 6) {
+            Toggle(isOn: confirmationBinding(job: job, asset: asset, rule: issue.rule)) {
+                Text(confirmed ? "已人工确认（不计入待处理）" : "人工确认这一项")
+                    .font(.caption)
+            }
+            .toggleStyle(.checkbox)
+            if let record = store.preflightConfirmation(jobID: job.id, assetID: asset.id, rule: issue.rule) {
+                Text(FileDateText.string(from: record.confirmedAt))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func confirmationBinding(job: Job, asset: JobAsset, rule: PreflightRule) -> Binding<Bool> {
+        Binding(
+            get: {
+                store.preflightConfirmation(jobID: job.id, assetID: asset.id, rule: rule) != nil
+            },
+            set: { newValue in
+                do {
+                    try store.setPreflightConfirmation(
+                        jobID: job.id,
+                        assetID: asset.id,
+                        rule: rule,
+                        confirmed: newValue
+                    )
+                    actionError = nil
+                } catch {
+                    actionError = error.localizedDescription
+                }
+            }
+        )
+    }
+
+    private func exportReport(job: Job) {
+        let spec = store.printSpec(for: job.customer)
+        let checks = store.preflightChecks
+        let results = pdfAssets(job).map { asset in
+            (asset: asset, issues: store.preflightIssues(for: asset, customer: job.customer))
+        }
+        let text = PreflightReport.build(job: job, spec: spec, checks: checks, results: results)
+        let panel = NSSavePanel()
+        panel.title = "导出逐项预检清单"
+        panel.nameFieldStringValue = "\(Self.fileSafe(job.shortLabel.isEmpty ? job.title : job.shortLabel))-预检清单.md"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            exportMessage = "已导出：\(url.lastPathComponent)"
+            actionError = nil
+        } catch {
+            actionError = "导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    private static func fileSafe(_ raw: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "工单" : cleaned
     }
 
     private func symbol(for severity: PreflightSeverity) -> String {

@@ -20,25 +20,43 @@ enum PDFPreflight {
         (fileName as NSString).pathExtension.lowercased() == "pdf"
     }
 
+    /// Bump when the check logic changes so stale cache entries are never reused.
+    static let engineVersion = "3"
+
+    /// Cache key combines content hash, the spec fields that affect findings, and
+    /// the selected check set. A bare sha256 key would let the same PDF reuse a
+    /// result computed for another customer's bleed spec.
+    static func cacheKey(sha256: String, spec: PrintSpec, checks: PreflightChecks) -> String {
+        "v\(engineVersion)|\(sha256)|\(spec.preflightFingerprint)|\(checks.fingerprint)"
+    }
+
     static func check(file url: URL, spec: PrintSpec, checks: PreflightChecks = .all) -> [PreflightIssue] {
         guard let doc = CGPDFDocument(url as CFURL) else {
             return [PreflightIssue(
                 severity: .warning,
                 title: "无法解析 PDF",
-                detail: "这个文件可能不是有效的 PDF，已跳过预检。"
+                detail: "这个文件可能不是有效的 PDF，已跳过预检。",
+                rule: .parse,
+                evidence: "CGPDFDocument 无法打开该文件。"
             )]
         }
 
         let pageCount = doc.numberOfPages
         guard pageCount > 0 else {
-            return [PreflightIssue(severity: .warning, title: "空 PDF", detail: "文档没有页面。")]
+            return [PreflightIssue(
+                severity: .warning,
+                title: "空 PDF",
+                detail: "文档没有页面。",
+                rule: .empty,
+                evidence: "CGPDFDocument.numberOfPages == 0。"
+            )]
         }
 
         var issues: [PreflightIssue] = []
-        var rgbPages = 0
-        var nonEmbeddedFonts = Set<String>()
-        var lowResImages = 0
-        var bleedShortPages = 0
+        var rgbPages: [Int] = []
+        var missingFontPages: [String: Set<Int>] = [:]
+        var lowResByPage: [(page: Int, count: Int)] = []
+        var bleedShortPages: [Int] = []
         var checkedFonts = 0
 
         for pageNumber in 1...pageCount {
@@ -57,10 +75,11 @@ enum PDFPreflight {
                 if Self.pageContentUsesRGB(dict, rgbSpaceNames: rgbSpaceNames) { pageUsesRGB = true }
                 if let xobjects = dictionary(forKey: "XObject", in: resources),
                    Self.xObjectsUseRGB(xobjects) { pageUsesRGB = true }
-                if pageUsesRGB { rgbPages += 1 }
+                if pageUsesRGB { rgbPages.append(pageNumber) }
             }
             if checks.lowRes, let xobjects = dictionary(forKey: "XObject", in: resources) {
-                lowResImages += Self.countLowResImages(in: xobjects)
+                let count = Self.countLowResImages(in: xobjects)
+                if count > 0 { lowResByPage.append((pageNumber, count)) }
             }
             if checks.fonts, let fonts = dictionary(forKey: "Font", in: resources) {
                 for (name, entry) in Self.entries(in: fonts) {
@@ -72,51 +91,76 @@ enum PDFPreflight {
                     if let descriptor = Self.dictionary(forKey: "FontDescriptor", in: fontDict),
                        Self.hasEmbeddedFont(in: descriptor) { continue }
                     if Self.cidFontEmbedded(fontDict) { continue }
-                    nonEmbeddedFonts.insert(base)
+                    missingFontPages[base, default: []].insert(pageNumber)
                 }
             }
-            if checks.bleed, Self.pageIsShortOnBleed(dict, spec: spec) { bleedShortPages += 1 }
+            if checks.bleed, Self.pageIsShortOnBleed(dict, spec: spec) { bleedShortPages.append(pageNumber) }
         }
 
-        if checks.rgb, rgbPages > 0 {
+        if checks.rgb, !rgbPages.isEmpty {
             issues.append(PreflightIssue(
                 severity: .warning,
                 title: "检测到 RGB 颜色",
-                detail: "\(rgbPages) 个页面使用了 RGB 颜色空间。胶印通常要求 CMYK，请向印刷厂确认其 ICC 与色彩要求。"
+                detail: "\(rgbPages.count) 个页面使用了 RGB 颜色空间。胶印通常要求 CMYK，请向印刷厂确认其 ICC 与色彩要求。",
+                rule: .rgb,
+                pages: rgbPages,
+                evidence: "第 \(pageList(rgbPages)) 页的资源或内容流出现 DeviceRGB（rg/RG、3 分量 sc 或 DeviceRGB 色彩空间）。"
             ))
         }
-        if checks.fonts, !nonEmbeddedFonts.isEmpty {
+        if checks.fonts, !missingFontPages.isEmpty {
+            let names = missingFontPages.keys.sorted()
+            let pages = Array(Set(missingFontPages.values.flatMap { $0 })).sorted()
+            let pageDetail = names.map { name in
+                "\(name)（第 \(pageList(missingFontPages[name]?.sorted() ?? [])) 页）"
+            }.joined(separator: "、")
             issues.append(PreflightIssue(
                 severity: .error,
                 title: "字体未嵌入",
-                detail: "以下字体没有嵌入，输出时可能被替换：\(nonEmbeddedFonts.sorted().joined(separator: "、"))"
+                detail: "以下字体没有嵌入，输出时可能被替换：\(names.joined(separator: "、"))",
+                rule: .fonts,
+                pages: pages,
+                evidence: "FontDescriptor 缺少 FontFile/FontFile2/FontFile3，且不是标准 14 字体：\(pageDetail)。"
             ))
         }
-        if checks.bleed, bleedShortPages > 0 {
+        if checks.bleed, !bleedShortPages.isEmpty {
             issues.append(PreflightIssue(
                 severity: .warning,
                 title: "出血可能不足",
-                detail: "\(bleedShortPages) 个页面的裁切/媒体框间距小于规范要求的 \(Self.format(spec.bleedMMClamped)) mm。"
+                detail: "\(bleedShortPages.count) 个页面的裁切/媒体框间距小于规范要求的 \(Self.format(spec.bleedMMClamped)) mm。",
+                rule: .bleed,
+                pages: bleedShortPages,
+                evidence: "按客户规范 \(Self.format(spec.bleedMMClamped)) mm 核对第 \(pageList(bleedShortPages)) 页的 TrimBox/BleedBox 与 MediaBox 间距。"
             ))
         }
-        if checks.lowRes, lowResImages > 0 {
+        if checks.lowRes, !lowResByPage.isEmpty {
+            let total = lowResByPage.reduce(0) { $0 + $1.count }
+            let pages = lowResByPage.map(\.page)
+            let perPage = lowResByPage.map { "第 \($0.page) 页 \($0.count) 张" }.joined(separator: "、")
             issues.append(PreflightIssue(
                 severity: .warning,
                 title: "疑似低分辨率图片",
-                detail: "发现 \(lowResImages) 张图片像素尺寸偏低，请放大检查是否低于 300 dpi。"
+                detail: "发现 \(total) 张图片像素尺寸偏低，请放大检查是否低于 300 dpi。",
+                rule: .lowRes,
+                pages: pages,
+                evidence: "\(perPage) 图片的宽或高小于 700 px（按像素阈值提示，需结合成品尺寸人工确认 dpi）。"
             ))
         }
         if checks.selectedCount == 0 {
             issues.append(PreflightIssue(
                 severity: .info,
                 title: "未启用检查项",
-                detail: "在预检面板勾选需要检查的项目。"
+                detail: "在预检面板勾选需要检查的项目。",
+                rule: .noChecks,
+                evidence: "当前 5 项检查全部关闭。"
             ))
         } else if issues.isEmpty {
             issues.append(PreflightIssue(
                 severity: .info,
                 title: "基础预检通过",
-                detail: "未发现已启用项目的常见问题。共检查 \(pageCount) 页、\(checkedFonts) 处字体引用；TAC 与专色仍需人工或专业软件复核。"
+                detail: "未发现已启用项目的常见问题。共检查 \(pageCount) 页、\(checkedFonts) 处字体引用；TAC 与专色仍需人工或专业软件复核。",
+                rule: .passed,
+                pages: Array(1...pageCount),
+                evidence: "已启用 \(checks.selectedCount) 项检查：\(checks.selectedRules.map(\.title).joined(separator: "、"))；共 \(pageCount) 页、\(checkedFonts) 处字体引用。"
             ))
         }
         // Authoring software / Illustrator version from PDF metadata (advisory only).
@@ -124,10 +168,17 @@ enum PDFPreflight {
             issues.append(PreflightIssue(
                 severity: .info,
                 title: "制作软件 / AI 版本",
-                detail: app
+                detail: app,
+                rule: .authoring,
+                evidence: "PDF Info 字典的 Creator/Producer：\(app)"
             ))
         }
         return issues
+    }
+
+    private static func pageList(_ pages: [Int]) -> String {
+        let shown = pages.prefix(12).map(String.init).joined(separator: "、")
+        return pages.count > 12 ? "\(shown) 等 \(pages.count)" : shown
     }
 
     /// Reads Producer/Creator from the PDF Info dictionary. Illustrator version

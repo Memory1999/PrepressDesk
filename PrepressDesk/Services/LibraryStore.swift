@@ -63,7 +63,9 @@ final class LibraryStore: ObservableObject {
     @Published var hiddenFinishingOptions: [String] = []
     /// User-added sub-styles keyed by box type (彩盒 → 小盒/中盒...).
     @Published var customStylesByBox: [String: [String]] = [:]
-    /// Preflight findings keyed by asset sha256, computed off the main thread.
+    /// Built-in sub-styles the shop removed, keyed by box type (can be restored).
+    @Published var hiddenStylesByBox: [String: [String]] = [:]
+    /// Preflight findings keyed by PDFPreflight.cacheKey (sha256 + spec + checks).
     @Published var preflightCache: [String: [PreflightIssue]] = [:]
     /// User-selected preflight checks; changing them clears the cache.
     @Published var preflightChecks = PreflightChecks.all
@@ -116,8 +118,9 @@ final class LibraryStore: ObservableObject {
         static let customFinishingByGroup = "prepress.customFinishingByGroup"
         static let hiddenFinishingOptions = "prepress.hiddenFinishingOptions"
         static let customStylesByBox = "prepress.customStylesByBox"
+        static let hiddenStylesByBox = "prepress.hiddenStylesByBox"
         static let preflightChecks = "prepress.preflightChecks"
-        static let all = [bookmark, path, rules, defaultCustomer, printSpecs, reminderHour, reminderMinute, reminderEnabled, sortMode, customBoxes, customPapers, customFinishing, customFinishingGroups, customFinishingByGroup, hiddenFinishingOptions, customStylesByBox, preflightChecks]
+        static let all = [bookmark, path, rules, defaultCustomer, printSpecs, reminderHour, reminderMinute, reminderEnabled, sortMode, customBoxes, customPapers, customFinishing, customFinishingGroups, customFinishingByGroup, hiddenFinishingOptions, customStylesByBox, hiddenStylesByBox, preflightChecks]
     }
 
     init() {
@@ -138,9 +141,23 @@ final class LibraryStore: ObservableObject {
     @Published var activityMessage: String?
     @Published var activityProgress: Double?
     @Published var focusCustomerRequest = 0
+    /// 空文件夹不会产生 JobAsset。这个版本号只在目录结构可能变化时递增，
+    /// 让文件列表只在真正需要时重扫磁盘，而不是每次 SwiftUI 重绘都扫。
+    @Published var directoryRevision = 0
     private var isResyncing = false
     private var undoRemoval: RemovalUndo?
-    private var precomputedHashes: [String: (String, Int64)] = [:]
+    /// 后台预计算的新文件/已变化文件哈希：路径 → (sha256, 字节数, 修改时间)。
+    private var precomputedHashes: [String: (hash: String, bytes: Int64, modifiedAt: Date?)] = [:]
+    /// Cache keys currently being checked, so concurrent callers never schedule
+    /// the same (sha256, spec, checks) fingerprint twice.
+    @Published private(set) var preflightInFlight: Set<String> = []
+
+    /// 保存时检测到其他窗口/后台已改过同一字段时给出的提示。
+    @Published var lastSaveNotice: String?
+
+    func clearSaveNotice() {
+        if lastSaveNotice != nil { lastSaveNotice = nil }
+    }
 
     func requestNewJob() {
         newJobRequest += 1
@@ -240,8 +257,14 @@ final class LibraryStore: ObservableObject {
             libraryURL = url
             if fileManager.fileExists(atPath: url.path) {
                 reload()
-                resyncFromDisk()
                 refreshPreflight()
+                // 先把已缓存的工单显示出来，再在后台核对访达里新增或删除的
+                // 文件。不要在启动路径上同步扫库两遍。
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.resyncFromDiskInBackground()
+                    self.refreshPreflight()
+                }
             } else {
                 jobs = []
                 loadError = "库文件夹不存在：\(url.path)"
@@ -300,6 +323,7 @@ final class LibraryStore: ObservableObject {
             jobs = []
             loadError = error.localizedDescription
         }
+        directoryRevision += 1
         scheduleReminder()
     }
 
@@ -350,6 +374,7 @@ final class LibraryStore: ObservableObject {
             }
 
             var newAssets: [JobAsset] = []
+            var assetsMetaChanged = false
             for slot in Slot.allCases {
                 let slotURL = folder.appendingPathComponent(slot.folderName, isDirectory: true)
                 let onDisk = Self.relativeFiles(in: slotURL, fileManager: fileManager)
@@ -359,18 +384,58 @@ final class LibraryStore: ObservableObject {
                 }
                 for name in onDisk.sorted() {
                     if let asset = existing[name] {
-                        newAssets.append(asset)
+                        // Finder 覆盖同名文件时，比较修改时间与大小判断内容是否已变化。
+                        let fileURL = SlotPath.appending(name, to: slotURL) ?? slotURL.appendingPathComponent(name)
+                        let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                        let diskSize = Int64(values?.fileSize ?? -1)
+                        let diskMtime = values?.contentModificationDate
+                        let metaMissing = asset.fileModifiedAt == nil
+                        let mtimeSame: Bool = {
+                            guard let stored = asset.fileModifiedAt, let diskMtime else { return metaMissing }
+                            return abs(stored.timeIntervalSince(diskMtime)) < 1.0
+                        }()
+                        if asset.byteCount == diskSize && mtimeSame {
+                            if metaMissing {
+                                var synced = asset
+                                synced.fileModifiedAt = diskMtime
+                                newAssets.append(synced)
+                                assetsMetaChanged = true
+                            } else {
+                                newAssets.append(asset)
+                            }
+                            continue
+                        }
+                        // 内容已在访达里被替换：重新计算哈希并保留 asset id（人工确认不丢）。
+                        let hash: String
+                        let bytes: Int64
+                        if let cached = precomputedHashes[fileURL.path] {
+                            hash = cached.hash
+                            bytes = cached.bytes
+                        } else {
+                            hash = (try? ContentHash.sha256Hex(file: fileURL)) ?? asset.sha256
+                            bytes = (try? byteCount(of: fileURL)) ?? diskSize
+                        }
+                        var updated = asset
+                        if !hash.isEmpty { updated.sha256 = hash }
+                        if bytes >= 0 { updated.byteCount = bytes }
+                        updated.fileModifiedAt = precomputedHashes[fileURL.path]?.modifiedAt ?? diskMtime
+                        updated.isDuplicate = findByHash(updated.sha256) != nil
+                        newAssets.append(updated)
+                        assetsMetaChanged = true
                         continue
                     }
                     let fileURL = SlotPath.appending(name, to: slotURL) ?? slotURL.appendingPathComponent(name)
                     let hash: String
                     let bytes: Int64
+                    let modifiedAt: Date?
                     if let cached = precomputedHashes[fileURL.path] {
-                        hash = cached.0
-                        bytes = cached.1
+                        hash = cached.hash
+                        bytes = cached.bytes
+                        modifiedAt = cached.modifiedAt
                     } else {
                         hash = (try? ContentHash.sha256Hex(file: fileURL)) ?? ""
                         bytes = (try? byteCount(of: fileURL)) ?? 0
+                        modifiedAt = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
                     }
                     let duplicate = findByHash(hash)
                     newAssets.append(JobAsset(
@@ -382,14 +447,15 @@ final class LibraryStore: ObservableObject {
                         addedAt: Date(),
                         isDuplicate: duplicate != nil,
                         duplicateOfJobID: duplicate?.job.id,
-                        duplicateOfAssetID: duplicate?.asset.id
+                        duplicateOfAssetID: duplicate?.asset.id,
+                        fileModifiedAt: modifiedAt
                     ))
                 }
             }
 
             let before = Set(diskJob.assets.map(\.id))
             let after = Set(newAssets.map(\.id))
-            let assetsChanged = before != after
+            let assetsChanged = before != after || assetsMetaChanged
             result.assets = newAssets
             if identityChanged || assetsChanged {
                 try? writeJobFile(result, libraryURL: libraryURL)
@@ -420,6 +486,7 @@ final class LibraryStore: ObservableObject {
             refreshPreflight()
         }
         precomputedHashes.removeAll()
+        directoryRevision += 1
         return changed
     }
 
@@ -490,13 +557,24 @@ final class LibraryStore: ObservableObject {
         return job
     }
 
-    func save(_ job: Job) throws {
+    /// Saves a job. When `base` (the snapshot the editor loaded) is supplied and the
+    /// stored job has changed since then, fields are merged three-way: fields changed
+    /// in this editor win, untouched fields keep the latest stored value. Returns the
+    /// job actually written so the editor can refresh its baseline.
+    @discardableResult
+    func save(_ job: Job, basedOn base: Job? = nil) throws -> Job {
         guard let libraryURL else { throw LibraryError.noLibrary }
         guard let index = jobs.firstIndex(where: { $0.id == job.id }) else {
             throw LibraryError.jobNotFound
         }
 
         var updated = job
+        var conflicts: [String] = []
+        if let base, let current = jobs.first(where: { $0.id == job.id }), current != base {
+            updated = Job.merged(base: base, mine: job, theirs: current)
+            conflicts = Job.conflictingFields(base: base, mine: job, theirs: current)
+        }
+        lastSaveNotice = conflicts.isEmpty ? nil : "已合并其他修改；以下字段两处同时改过，以当前窗口为准：\(conflicts.joined(separator: "、"))"
         updated.modifiedAt = Date()
         updated.customer = updated.customer.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.orderNumber = Self.storedOrderNumber(updated.orderNumber)
@@ -530,6 +608,7 @@ final class LibraryStore: ObservableObject {
         jobs[index] = updated
         sortJobs()
         scheduleReminder()
+        return updated
     }
 
     func deleteJob(_ jobID: UUID) throws {
@@ -549,6 +628,108 @@ final class LibraryStore: ObservableObject {
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder.path)
     }
 
+    // MARK: - Library folder management
+
+    /// Customer folders that currently exist at the root of the library, including
+    /// empty folders that do not contain a job yet.
+    func libraryCustomerFolders() -> [String] {
+        guard let libraryURL,
+              let urls = try? fileManager.contentsOfDirectory(
+                at: libraryURL,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+              ) else { return [] }
+        return urls
+            .filter { isDirectory($0) && !$0.lastPathComponent.hasPrefix(".") }
+            .map(\.lastPathComponent)
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// Creates an empty customer folder at the library root. Jobs can then be moved
+    /// into it by changing their customer name.
+    @discardableResult
+    func createLibraryCustomerFolder(named rawName: String) throws -> String {
+        guard let libraryURL else { throw LibraryError.noLibrary }
+        let name = sanitize(rawName, allowEmpty: false)
+        guard !rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LibraryError.message("请填写客户文件夹名称")
+        }
+        guard name != "未命名" else { throw LibraryError.message("文件夹名称不合法") }
+        let destination = libraryURL.appendingPathComponent(name, isDirectory: true)
+        guard !fileManager.fileExists(atPath: destination.path) else {
+            throw LibraryError.message("已经有同名客户文件夹")
+        }
+        try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
+        objectWillChange.send()
+        return name
+    }
+
+    /// Renames a customer folder and updates the stored customer name and relative
+    /// path of every job inside it, so the library stays in sync with the disk.
+    @discardableResult
+    func renameLibraryCustomerFolder(from oldName: String, to rawNewName: String) throws -> String {
+        guard let libraryURL else { throw LibraryError.noLibrary }
+        let oldURL = libraryURL.appendingPathComponent(oldName, isDirectory: true)
+        guard isDirectory(oldURL) else { throw LibraryError.missingFolder }
+        let newName = sanitize(rawNewName, allowEmpty: false)
+        guard !rawNewName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, newName != "未命名" else {
+            throw LibraryError.message("文件夹名称不合法")
+        }
+        guard newName != oldName else { return oldName }
+        let newURL = libraryURL.appendingPathComponent(newName, isDirectory: true)
+        guard !fileManager.fileExists(atPath: newURL.path) else {
+            throw LibraryError.message("已经有同名客户文件夹")
+        }
+
+        try fileManager.moveItem(at: oldURL, to: newURL)
+        let oldPrefix = oldName + "/"
+        var updatedJobs = jobs
+        let affected = updatedJobs.indices.filter { updatedJobs[$0].relativePath.hasPrefix(oldPrefix) }
+        do {
+            for index in affected {
+                let suffix = String(updatedJobs[index].relativePath.dropFirst(oldPrefix.count))
+                updatedJobs[index].customer = newName
+                updatedJobs[index].relativePath = newName + "/" + suffix
+                updatedJobs[index].modifiedAt = Date()
+                recentlyRenamed[updatedJobs[index].id] = Date()
+                try writeJobFile(updatedJobs[index], libraryURL: libraryURL)
+            }
+        } catch {
+            // Best-effort rollback so a failed job.json write does not leave the
+            // in-memory library pointing at paths that were never moved.
+            try? fileManager.moveItem(at: newURL, to: oldURL)
+            for index in affected {
+                let suffix = String(updatedJobs[index].relativePath.dropFirst((newName + "/").count))
+                updatedJobs[index].customer = oldName
+                updatedJobs[index].relativePath = oldPrefix + suffix
+                try? writeJobFile(updatedJobs[index], libraryURL: libraryURL)
+            }
+            throw error
+        }
+        jobs = updatedJobs
+        sortJobs()
+        objectWillChange.send()
+        return newName
+    }
+
+    /// Only empty customer folders can be removed here. This prevents accidentally
+    /// trashing jobs from the folder manager; jobs are deleted from the job list.
+    func deleteLibraryCustomerFolder(_ name: String) throws {
+        guard let libraryURL else { throw LibraryError.noLibrary }
+        let url = libraryURL.appendingPathComponent(name, isDirectory: true)
+        guard isDirectory(url) else { throw LibraryError.missingFolder }
+        let visible = (try? fileManager.contentsOfDirectory(
+            at: url,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        guard visible.isEmpty else {
+            throw LibraryError.message("这个文件夹里还有工单或文件。请先移走或删除里面的内容。")
+        }
+        try fileManager.trashItem(at: url, resultingItemURL: nil)
+        objectWillChange.send()
+    }
+
     // MARK: - Files
 
     @discardableResult
@@ -557,7 +738,9 @@ final class LibraryStore: ObservableObject {
         jobID: UUID,
         slot: Slot,
         markDuplicateOf: (jobID: UUID, assetID: UUID)?,
-        relativePath: String? = nil
+        relativePath: String? = nil,
+        knownDigest: String? = nil,
+        refresh: Bool = true
     ) throws -> JobAsset {
         guard libraryURL != nil else { throw LibraryError.noLibrary }
         guard jobs.contains(where: { $0.id == jobID }) else { throw LibraryError.jobNotFound }
@@ -591,9 +774,15 @@ final class LibraryStore: ObservableObject {
 
             let digest: String
             let bytes: Int64
+            let modifiedAt: Date?
             do {
-                digest = try ContentHash.sha256Hex(file: destination)
+                if let knownDigest, !knownDigest.isEmpty {
+                    digest = knownDigest
+                } else {
+                    digest = try ContentHash.sha256Hex(file: destination)
+                }
                 bytes = try byteCount(of: destination)
+                modifiedAt = try? destination.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
             } catch {
                 try? fileManager.removeItem(at: destination)
                 throw error
@@ -608,7 +797,8 @@ final class LibraryStore: ObservableObject {
                 addedAt: Date(),
                 isDuplicate: markDuplicateOf != nil,
                 duplicateOfJobID: markDuplicateOf?.jobID,
-                duplicateOfAssetID: markDuplicateOf?.assetID
+                duplicateOfAssetID: markDuplicateOf?.assetID,
+                fileModifiedAt: modifiedAt
             )
         }
 
@@ -626,7 +816,7 @@ final class LibraryStore: ObservableObject {
             }
             throw error
         }
-        refreshPreflight()
+        if refresh { refreshPreflight() }
         return asset
     }
 
@@ -636,7 +826,9 @@ final class LibraryStore: ObservableObject {
         jobID: UUID,
         slot: Slot,
         markDuplicateOf: (jobID: UUID, assetID: UUID)?,
-        relativePath: String? = nil
+        relativePath: String? = nil,
+        knownDigest: String? = nil,
+        refresh: Bool = true
     ) async throws -> JobAsset {
         guard libraryURL != nil else { throw LibraryError.noLibrary }
         guard jobs.contains(where: { $0.id == jobID }) else { throw LibraryError.jobNotFound }
@@ -659,7 +851,7 @@ final class LibraryStore: ObservableObject {
             throw LibraryError.message("路径不能超出这个位置")
         }
 
-        let copied: (String, Int64) = try await Task.detached(priority: .userInitiated) {
+        let copied: (String, Int64, Date?) = try await Task.detached(priority: .userInitiated) {
             let started = source.startAccessingSecurityScopedResource()
             defer { if started { source.stopAccessingSecurityScopedResource() } }
             let fm = FileManager.default
@@ -667,9 +859,14 @@ final class LibraryStore: ObservableObject {
             try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.copyItem(at: source, to: destination)
             do {
-                let digest = try ContentHash.sha256Hex(file: destination)
-                let values = try destination.resourceValues(forKeys: [.fileSizeKey])
-                return (digest, Int64(values.fileSize ?? 0))
+                let digest: String
+                if let knownDigest, !knownDigest.isEmpty {
+                    digest = knownDigest
+                } else {
+                    digest = try ContentHash.sha256Hex(file: destination)
+                }
+                let values = try destination.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                return (digest, Int64(values.fileSize ?? 0), values.contentModificationDate)
             } catch {
                 try? fm.removeItem(at: destination)
                 throw error
@@ -685,7 +882,8 @@ final class LibraryStore: ObservableObject {
             addedAt: Date(),
             isDuplicate: markDuplicateOf != nil,
             duplicateOfJobID: markDuplicateOf?.jobID,
-            duplicateOfAssetID: markDuplicateOf?.assetID
+            duplicateOfAssetID: markDuplicateOf?.assetID,
+            fileModifiedAt: copied.2
         )
         do {
             try mutate(jobID) { job in
@@ -695,8 +893,108 @@ final class LibraryStore: ObservableObject {
             try? fileManager.removeItem(at: destination)
             throw error
         }
-        refreshPreflight()
+        if refresh { refreshPreflight() }
         return asset
+    }
+
+    /// 批量放入文件：逐个复制/算哈希，成功项合并成一次 job.json 写入，末尾只调度一次预检。
+    /// 返回与 requests 等长的结果；单项失败不会中断其他项。
+    func importBatchInBackground(
+        _ requests: [PendingFileImport],
+        jobID: UUID,
+        refresh: Bool = true
+    ) async -> [Result<JobAsset, Error>] {
+        guard libraryURL != nil else {
+            return requests.map { _ in .failure(LibraryError.noLibrary) }
+        }
+        guard let job = jobs.first(where: { $0.id == jobID }), let folder = jobFolderURL(job) else {
+            return requests.map { _ in .failure(LibraryError.jobNotFound) }
+        }
+        var results: [Result<JobAsset, Error>] = []
+        var staged: [(asset: JobAsset, destination: URL)] = []
+        for request in requests {
+            do {
+                if FileKind.isExplodableFolder(request.source) {
+                    throw LibraryError.message("不能把文件夹当作一个文件放入")
+                }
+                guard let normalized = SlotPath.normalize(request.relativePath) else {
+                    throw LibraryError.message("路径不能超出这个位置")
+                }
+                if SlotPath.isHidden(normalized) {
+                    throw LibraryError.message("不能放入隐藏文件")
+                }
+                let slotFolder = folder.appendingPathComponent(request.slot.folderName, isDirectory: true)
+                try fileManager.createDirectory(at: slotFolder, withIntermediateDirectories: true)
+                let storedName = uniqueRelativeFilePath(preferred: normalized, in: slotFolder)
+                guard let destination = SlotPath.appending(storedName, to: slotFolder) else {
+                    throw LibraryError.message("路径不能超出这个位置")
+                }
+                let source = request.source
+                let copied: (String, Int64, Date?) = try await Task.detached(priority: .userInitiated) {
+                    let started = source.startAccessingSecurityScopedResource()
+                    defer { if started { source.stopAccessingSecurityScopedResource() } }
+                    let fm = FileManager.default
+                    guard fm.fileExists(atPath: source.path) else { throw LibraryError.missingFile }
+                    try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try fm.copyItem(at: source, to: destination)
+                    do {
+                        let digest: String
+                        if let known = request.knownDigest, !known.isEmpty {
+                            digest = known
+                        } else {
+                            digest = try ContentHash.sha256Hex(file: destination)
+                        }
+                        let values = try destination.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                        return (digest, Int64(values.fileSize ?? 0), values.contentModificationDate)
+                    } catch {
+                        try? fm.removeItem(at: destination)
+                        throw error
+                    }
+                }.value
+                let asset = JobAsset(
+                    id: UUID(),
+                    slot: request.slot,
+                    fileName: storedName,
+                    sha256: copied.0,
+                    byteCount: copied.1,
+                    addedAt: Date(),
+                    isDuplicate: request.markDuplicateOf != nil,
+                    duplicateOfJobID: request.markDuplicateOf?.jobID,
+                    duplicateOfAssetID: request.markDuplicateOf?.assetID,
+                    fileModifiedAt: copied.2
+                )
+                staged.append((asset, destination))
+                results.append(.success(asset))
+            } catch {
+                results.append(.failure(error))
+            }
+        }
+        if !staged.isEmpty {
+            do {
+                try mutate(jobID) { job in
+                    job.assets.append(contentsOf: staged.map(\.asset))
+                }
+            } catch {
+                for item in staged {
+                    try? fileManager.removeItem(at: item.destination)
+                }
+                results = results.map { result in
+                    if case .success = result { return .failure(error) }
+                    return result
+                }
+            }
+        }
+        if refresh { refreshPreflight() }
+        return results
+    }
+
+    /// 单个待放入文件（批量导入用）。`markDuplicateOf` 为 nil 表示按新文件放入。
+    struct PendingFileImport {
+        var source: URL
+        var slot: Slot
+        var relativePath: String
+        var markDuplicateOf: (jobID: UUID, assetID: UUID)?
+        var knownDigest: String? = nil
     }
 
     func unzipAssetInBackground(jobID: UUID, assetID: UUID, password: String? = nil) async throws -> Int {
@@ -787,6 +1085,7 @@ final class LibraryStore: ObservableObject {
             try? fileManager.moveItem(at: destination, to: source)
             throw error
         }
+        directoryRevision += 1
     }
 
     /// Moves every file under `relativeFolder` to another slot and moves that directory on disk.
@@ -802,7 +1101,6 @@ final class LibraryStore: ObservableObject {
             let asset = job.assets[index]
             return asset.slot == sourceSlot && asset.fileName.hasPrefix(prefix)
         }
-        guard !indexes.isEmpty else { throw LibraryError.message("这个文件夹里没有文件") }
         guard let folder = jobFolderURL(job) else { throw LibraryError.noLibrary }
 
         let sourceRoot = folder.appendingPathComponent(sourceSlot.folderName, isDirectory: true)
@@ -835,6 +1133,7 @@ final class LibraryStore: ObservableObject {
             try? fileManager.moveItem(at: destinationDir, to: sourceDir)
             throw error
         }
+        directoryRevision += 1
     }
 
     /// Renames a file or a folder inside a slot, updating both disk and the stored
@@ -891,7 +1190,10 @@ final class LibraryStore: ObservableObject {
         } else if let index = job.assets.firstIndex(where: { $0.slot == slot && $0.fileName == oldRelative }) {
             changedAssets.append((index, oldRelative, newRelative))
         }
-        guard !changedAssets.isEmpty else { throw LibraryError.message("找不到这个文件") }
+        // A folder can exist on disk without any registered files (the user created
+        // it in 印前台, or it only contains not-yet-imported items). It must still
+        // be renameable; only a missing *file* is an error.
+        guard isFolder || !changedAssets.isEmpty else { throw LibraryError.message("找不到这个文件") }
 
         if newRelative != oldRelative {
             try fileManager.moveItem(at: source, to: destination)
@@ -905,6 +1207,7 @@ final class LibraryStore: ObservableObject {
             if newRelative != oldRelative { try? fileManager.moveItem(at: destination, to: source) }
             throw error
         }
+        directoryRevision += 1
     }
 
     /// Extracts an already-stored .zip in place: files are imported into the same slot,
@@ -964,6 +1267,7 @@ final class LibraryStore: ObservableObject {
         if imported > 0 {
             try? deleteAsset(jobID: jobID, assetID: assetID)
         }
+        directoryRevision += 1
         refreshPreflight()
         return imported
     }
@@ -1014,6 +1318,7 @@ final class LibraryStore: ObservableObject {
         }
         try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
         try mutate(jobID) { _ = $0 } // refresh modifiedAt so the file browser reloads
+        directoryRevision += 1
     }
 
     /// Creates a real, openable Word / Excel / PDF document and registers it as an asset.
@@ -1039,6 +1344,7 @@ final class LibraryStore: ObservableObject {
             isDuplicate: false, duplicateOfJobID: nil, duplicateOfAssetID: nil
         )
         try mutate(jobID) { $0.assets.append(asset) }
+        directoryRevision += 1
     }
 
     private func templateData(for kind: NewDocumentKind) throws -> Data {
@@ -1187,7 +1493,7 @@ final class LibraryStore: ObservableObject {
                 remove.insert(asset.id)
             }
         }
-        guard !remove.isEmpty else { return }
+        guard !remove.isEmpty || !folders.isEmpty else { return }
 
         var trashed = Set<UUID>()
         var undoItems: [(asset: JobAsset, trashURL: URL, originalURL: URL)] = []
@@ -1212,7 +1518,9 @@ final class LibraryStore: ObservableObject {
         for folder in folders {
             if let url = storedItemURL(job: job, slot: slot, relativePath: folder),
                fileManager.fileExists(atPath: url.path) {
-                try? fileManager.removeItem(at: url)
+                // Move the directory to the Trash instead of permanently deleting it,
+                // especially when it is an empty folder with no asset to undo.
+                try? fileManager.trashItem(at: url, resultingItemURL: nil)
             }
         }
         job.assets.removeAll { trashed.contains($0.id) }
@@ -1220,6 +1528,7 @@ final class LibraryStore: ObservableObject {
         if !undoItems.isEmpty {
             undoRemoval = RemovalUndo(jobID: jobID, restored: undoItems)
         }
+        directoryRevision += 1
         refreshPreflight()
         if let failure { throw failure }
     }
@@ -1248,6 +1557,7 @@ final class LibraryStore: ObservableObject {
         }
         try save(job)
         undoRemoval = nil
+        directoryRevision += 1
         refreshPreflight()
     }
 
@@ -1283,24 +1593,41 @@ final class LibraryStore: ObservableObject {
                 let slotURL = folder.appendingPathComponent(slot.folderName, isDirectory: true)
                 let onDisk = Self.relativeFiles(in: slotURL, fileManager: fileManager)
                 let known = Set(job.assets.filter { $0.slot == slot }.map(\.fileName))
-                for name in onDisk where !known.contains(name) {
+                let byName = Dictionary(
+                    job.assets.filter { $0.slot == slot }.map { ($0.fileName, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                for name in onDisk {
                     let fileURL = SlotPath.appending(name, to: slotURL) ?? slotURL.appendingPathComponent(name)
+                    if known.contains(name) {
+                        // 已入库文件：只有修改时间或大小变化时才需要重新哈希。
+                        guard let asset = byName[name] else { continue }
+                        let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                        let diskSize = Int64(values?.fileSize ?? -1)
+                        let mtimeChanged: Bool = {
+                            guard let stored = asset.fileModifiedAt, let diskMtime = values?.contentModificationDate else {
+                                return asset.fileModifiedAt == nil && diskSize != asset.byteCount
+                            }
+                            return abs(stored.timeIntervalSince(diskMtime)) >= 1.0
+                        }()
+                        guard diskSize != asset.byteCount || mtimeChanged else { continue }
+                    }
                     pending.append((job.id, slot, name, fileURL))
                 }
             }
         }
         guard !pending.isEmpty else { return }
-        beginActivity("正在核对新文件…", progress: 0)
-        var hashed: [String: (String, Int64)] = [:]
+        beginActivity("正在核对文件…", progress: 0)
+        var hashed: [String: (hash: String, bytes: Int64, modifiedAt: Date?)] = [:]
         let total = Double(pending.count)
         for (index, item) in pending.enumerated() {
             let url = item.url
-            let result = await Task.detached(priority: .utility) { () -> (String, Int64) in
+            let result = await Task.detached(priority: .utility) { () -> (String, Int64, Date?) in
                 let hash = (try? ContentHash.sha256Hex(file: url)) ?? ""
-                let values = try? url.resourceValues(forKeys: [.fileSizeKey])
-                return (hash, Int64(values?.fileSize ?? 0))
+                let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                return (hash, Int64(values?.fileSize ?? 0), values?.contentModificationDate)
             }.value
-            hashed[item.url.path] = result
+            hashed[item.url.path] = (hash: result.0, bytes: result.1, modifiedAt: result.2)
             activityProgress = Double(index + 1) / total
         }
         precomputedHashes = hashed
@@ -1456,12 +1783,17 @@ final class LibraryStore: ObservableObject {
         guard !key.isEmpty else { return }
         printSpecs[key] = spec
         persistPrintSpecs()
+        // 规范字段参与缓存指纹：改完立即清掉旧结果并重算，避免沿用另一套出血/TAC 的结论。
+        preflightCache.removeAll()
+        refreshPreflight()
     }
 
     func resetPrintSpec(for customer: String) {
         let key = customer.trimmingCharacters(in: .whitespacesAndNewlines)
         printSpecs.removeValue(forKey: key)
         persistPrintSpecs()
+        preflightCache.removeAll()
+        refreshPreflight()
     }
 
     private func persistPrintSpecs() {
@@ -1471,68 +1803,163 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Preflight cache
 
+    /// Cache key for one PDF asset: content hash + customer spec fields + selected checks.
+    func preflightKey(for asset: JobAsset, customer: String) -> String {
+        PDFPreflight.cacheKey(
+            sha256: asset.sha256,
+            spec: printSpec(for: customer),
+            checks: preflightChecks
+        )
+    }
+
+    /// Cached findings for this job's spec/checks, or nil when not checked yet.
+    func preflightIssues(for asset: JobAsset, customer: String) -> [PreflightIssue]? {
+        preflightCache[preflightKey(for: asset, customer: customer)]
+    }
+
+    /// True while any PDF of the job is queued or being parsed.
+    func isPreflightRunning(for job: Job) -> Bool {
+        let spec = printSpec(for: job.customer)
+        return job.assets.contains { asset in
+            guard PDFPreflight.isPDF(fileName: asset.fileName) else { return false }
+            let key = PDFPreflight.cacheKey(sha256: asset.sha256, spec: spec, checks: preflightChecks)
+            return preflightInFlight.contains(key)
+        }
+    }
+
     /// Flags for the issues found on a job's PDFs, used by the 告警 sidebar and list badge.
     func preflightFlags(for job: Job) -> Set<PreflightFlag> {
         var flags: Set<PreflightFlag> = []
         for asset in job.assets where PDFPreflight.isPDF(fileName: asset.fileName) {
-            guard let issues = preflightCache[asset.sha256] else { continue }
+            guard let issues = preflightIssues(for: asset, customer: job.customer) else { continue }
             for issue in issues {
                 switch issue.severity {
                 case .error: flags.insert(.error)
                 case .warning: flags.insert(.warning)
                 case .info: break
                 }
-                if issue.title.contains("RGB") { flags.insert(.rgb) }
-                if issue.title.contains("字体") { flags.insert(.font) }
-                if issue.title.contains("出血") { flags.insert(.bleed) }
-                if issue.title.contains("分辨率") { flags.insert(.lowRes) }
+                switch issue.rule {
+                case .rgb: flags.insert(.rgb)
+                case .fonts: flags.insert(.font)
+                case .bleed: flags.insert(.bleed)
+                case .lowRes: flags.insert(.lowRes)
+                default:
+                    if issue.title.contains("RGB") { flags.insert(.rgb) }
+                    if issue.title.contains("字体") { flags.insert(.font) }
+                    if issue.title.contains("出血") { flags.insert(.bleed) }
+                    if issue.title.contains("分辨率") { flags.insert(.lowRes) }
+                }
             }
         }
         return flags
     }
 
     func hasPreflightIssues(_ job: Job) -> Bool {
-        preflightFlags(for: job).contains(.error) || preflightFlags(for: job).contains(.warning)
+        let flags = preflightFlags(for: job)
+        return flags.contains(.error) || flags.contains(.warning)
     }
 
     func preflightIssueText(for job: Job) -> String {
         var lines: [String] = []
         for asset in job.assets where PDFPreflight.isPDF(fileName: asset.fileName) {
-            if let issues = preflightCache[asset.sha256] {
+            if let issues = preflightIssues(for: asset, customer: job.customer) {
                 lines.append(contentsOf: issues.map(\.title))
             }
         }
         return lines.joined(separator: "、")
     }
 
-    /// Scans PDF assets that are not cached yet, off the main thread. Results are keyed
-    /// by sha256, so a re-scan after a file change naturally recomputes only new content.
+    /// Scans PDF assets that are not cached for the current (sha256, spec, checks)
+    /// fingerprint, off the main thread. Identical fingerprints in flight are skipped,
+    /// and results are written back once per batch.
     func refreshPreflight(force: Bool = false) {
         guard libraryURL != nil else { return }
         typealias Work = (key: String, url: URL, spec: PrintSpec)
-        var pending: [Work] = []
+        var pending: [String: Work] = [:]
         for job in jobs {
             let spec = printSpec(for: job.customer)
             for asset in job.assets where PDFPreflight.isPDF(fileName: asset.fileName) {
-                if !force && preflightCache[asset.sha256] != nil { continue }
+                let key = PDFPreflight.cacheKey(sha256: asset.sha256, spec: spec, checks: preflightChecks)
+                if !force && preflightCache[key] != nil { continue }
+                if preflightInFlight.contains(key) { continue }
+                if pending[key] != nil { continue }
                 guard let url = storedItemURL(job: job, slot: asset.slot, relativePath: asset.fileName),
                       fileManager.fileExists(atPath: url.path) else { continue }
-                pending.append((asset.sha256, url, spec))
+                pending[key] = (key, url, spec)
             }
         }
         guard !pending.isEmpty else { return }
+        let batch = Array(pending.values)
+        for work in batch { preflightInFlight.insert(work.key) }
         let checks = preflightChecks
         Task.detached(priority: .utility) {
             var results: [String: [PreflightIssue]] = [:]
-            for work in pending {
+            for work in batch {
                 results[work.key] = PDFPreflight.check(file: work.url, spec: work.spec, checks: checks)
             }
+            let final = results
+            let keys = batch.map(\.key)
             await MainActor.run {
-                for (key, issues) in results {
+                for key in keys { self.preflightInFlight.remove(key) }
+                for (key, issues) in final {
                     self.preflightCache[key] = issues
                 }
                 self.objectWillChange.send()
             }
+        }
+    }
+
+    // MARK: - Preflight confirmations
+
+    func preflightConfirmation(jobID: UUID, assetID: UUID, rule: PreflightRule) -> PreflightConfirmation? {
+        guard let job = jobs.first(where: { $0.id == jobID }) else { return nil }
+        return job.preflightConfirmations.first { $0.assetID == assetID && $0.rule == rule.rawValue }
+    }
+
+    /// Records or clears a manual confirmation on one checklist row. Persisted in job.json.
+    func setPreflightConfirmation(
+        jobID: UUID,
+        assetID: UUID,
+        rule: PreflightRule,
+        confirmed: Bool,
+        note: String = ""
+    ) throws {
+        try mutate(jobID) { job in
+            job.preflightConfirmations.removeAll { $0.assetID == assetID && $0.rule == rule.rawValue }
+            if confirmed {
+                job.preflightConfirmations.append(PreflightConfirmation(
+                    assetID: assetID,
+                    rule: rule.rawValue,
+                    note: note,
+                    confirmedAt: Date()
+                ))
+            }
+        }
+    }
+
+    // MARK: - Client review
+
+    func setClientReview(jobID: UUID, status: ClientReviewStatus, note: String) throws {
+        try mutate(jobID) { job in
+            job.clientReviewStatus = status
+            job.clientReviewNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+            job.clientReviewUpdatedAt = status == .none ? nil : Date()
+        }
+    }
+
+    /// Called after a review pack was exported: marks the job as sent (unless already
+    /// approved/changesRequested) and records an entry in the communication log.
+    func markReviewPackExported(jobID: UUID, fileName: String) throws {
+        try mutate(jobID) { job in
+            if job.clientReviewStatus == .none {
+                job.clientReviewStatus = .sent
+            }
+            job.clientReviewUpdatedAt = Date()
+            job.communications.append(CommunicationEntry(
+                direction: "client",
+                note: "已导出只读审稿包：\(fileName)",
+                createdAt: Date()
+            ))
         }
     }
 
@@ -2303,8 +2730,9 @@ final class LibraryStore: ObservableObject {
 
         // Preflight cache drives the 告警 sidebar filter and list badge.
         if let pdfAsset = created.assets.first(where: { PDFPreflight.isPDF(fileName: $0.fileName) }) {
-            preflightCache[pdfAsset.sha256] = [
-                PreflightIssue(severity: .warning, title: "检测到 RGB 颜色", detail: "测试")
+            let cacheKey = preflightKey(for: pdfAsset, customer: created.customer)
+            preflightCache[cacheKey] = [
+                PreflightIssue(severity: .warning, title: "检测到 RGB 颜色", detail: "测试", rule: .rgb, pages: [1])
             ]
             let flags = preflightFlags(for: created)
             try require(flags.contains(.rgb) && flags.contains(.warning), "缓存告警应产生 rgb/warning 标志，实际 \(flags)")
@@ -2393,6 +2821,29 @@ final class LibraryStore: ObservableObject {
                 "每个子规格应单独记住用纸"
             )
             try require(reloaded.processPlan.finishing.count == 3, "后工序应持久化，实际 \(reloaded.processPlan.finishing.count)")
+            // 工艺总结：子规格+用纸+后工序用「+」连接；后工序文字可直接改成自定义内容。
+            let summaryPlan = ProcessPlan(
+                boxType: "彩盒",
+                paperItems: [PaperItem(style: "小盒", paper: "350G单铜")],
+                finishing: ["哑膜", "局部UV", "击凸"]
+            )
+            try require(
+                summaryPlan.summaryLines.map(\.text) == ["小盒+350G单铜+哑膜+局部UV+击凸"],
+                "工艺总结应为「小盒+350G单铜+哑膜+局部UV+击凸」，实际 \(summaryPlan.summaryLines.map(\.text))"
+            )
+            var editedPlan = summaryPlan
+            editedPlan.finishingByStyle["小盒"] = ["哑膜", "丝印UV", "击凸"]
+            try require(
+                editedPlan.summaryLines.first?.text == "小盒+350G单铜+哑膜+丝印UV+击凸",
+                "把局部UV改成丝印UV后总结应随之更新"
+            )
+            let editedRoundTrip = try Self.makeDecoder().decode(
+                ProcessPlan.self, from: try Self.makeEncoder().encode(editedPlan)
+            )
+            try require(
+                editedRoundTrip.summaryLines.first?.text == "小盒+350G单铜+哑膜+丝印UV+击凸",
+                "自定义后工序文字应随方案持久化"
+            )
             try require(ProcessPlan.styles(for: "彩盒").contains("小盒"), "彩盒应有小盒子规格")
             try require(ProcessPlan.styles(for: "彩盒").contains("中盒"), "彩盒应有中盒子规格")
             try require(ProcessPlan.styles(for: "天地盒").contains("天盒"), "天地盒应有天盒子规格")
@@ -2498,6 +2949,38 @@ final class LibraryStore: ObservableObject {
             try require(styles(for: "彩盒").filter { $0 == "小盒" }.count == 1, "内置与自定义子规格不应重复")
             removeCustomStyle("特大盒", for: "彩盒")
             try require(!styles(for: "彩盒").contains("特大盒"), "删除自定义子规格应生效")
+
+            // 子规格按钮可改名、可删除（内置项删除后还能恢复）。
+            try require(renameStyle("小盒", to: "自检小盒", for: "彩盒") == "自检小盒", "内置子规格应可改名")
+            try require(styles(for: "彩盒").contains("自检小盒") && !styles(for: "彩盒").contains("小盒"), "改名后应显示新名称")
+            removeStyleOption("自检小盒", for: "彩盒")
+            try require(!styles(for: "彩盒").contains("自检小盒"), "删除重命名后的子规格应生效")
+            unhideStyleOption("小盒", for: "彩盒")
+            try require(styles(for: "彩盒").contains("小盒"), "恢复后内置子规格应回到列表")
+            removeStyleOption("中盒", for: "彩盒")
+            try require(!styles(for: "彩盒").contains("中盒"), "内置子规格应可删除")
+            // 后面还是原样恢复，避免影响本次自检的其它用例。
+            try require(renameStyle("中盒", to: "自检中盒", for: "彩盒") == nil, "已删除的内置子规格不在可选列表里")
+            unhideStyleOption("中盒", for: "彩盒")
+            try require(styles(for: "彩盒").contains("中盒"), "恢复后中盒应重新出现")
+
+            // 后工序按钮可改名、可删除；内置项同样支持恢复。
+            try require(
+                renameFinishingOption("哑膜", to: "自检哑膜", in: "覆膜") == "自检哑膜",
+                "内置后工序应可改名"
+            )
+            try require(
+                finishingOptions(in: "覆膜").contains("自检哑膜") && !finishingOptions(in: "覆膜").contains("哑膜"),
+                "改名后覆膜组应显示新名称"
+            )
+            removeFinishingOption("自检哑膜", in: "覆膜")
+            try require(!finishingOptions(in: "覆膜").contains("自检哑膜"), "删除重命名后的后工序应生效")
+            unhideFinishingOption("哑膜")
+            try require(finishingOptions(in: "覆膜").contains("哑膜"), "恢复后内置后工序应回到列表")
+            removeFinishingOption("触感膜", in: "覆膜")
+            try require(!finishingOptions(in: "覆膜").contains("触感膜"), "内置后工序应可删除")
+            unhideFinishingOption("触感膜")
+            try require(finishingOptions(in: "覆膜").contains("触感膜"), "恢复后触感膜应重新出现")
         }
 
         // Release regressions from the job-list and file-slot audit.
@@ -2585,6 +3068,381 @@ final class LibraryStore: ObservableObject {
                 "材质预设不应混入盒型"
             )
         }
+
+        // 空文件夹与客户文件夹管理（文件夹整理回归）。
+        do {
+            let folderJob = try createJob(
+                customer: "文件夹客户",
+                orderNumber: "FOLDER",
+                title: "空文件夹整理",
+                dueDate: nil
+            )
+            try createFolder(jobID: folderJob.id, slot: .incoming, parentPath: "", name: "空目录")
+            let incomingRoot = url(relativePath: folderJob.relativePath, in: library)
+                .appendingPathComponent(Slot.incoming.folderName, isDirectory: true)
+            try require(
+                fileManager.fileExists(atPath: incomingRoot.appendingPathComponent("空目录").path),
+                "新建的空文件夹应真实落盘"
+            )
+            try renameNode(
+                jobID: folderJob.id,
+                slot: .incoming,
+                relativePath: "空目录",
+                newName: "改名目录"
+            )
+            try require(
+                !fileManager.fileExists(atPath: incomingRoot.appendingPathComponent("空目录").path)
+                    && fileManager.fileExists(atPath: incomingRoot.appendingPathComponent("改名目录").path),
+                "没有任何文件的空文件夹也应可重命名"
+            )
+            try moveFolder(
+                jobID: folderJob.id,
+                from: .incoming,
+                relativeFolder: "改名目录",
+                to: .workOrder
+            )
+            let workOrderRoot = url(relativePath: folderJob.relativePath, in: library)
+                .appendingPathComponent(Slot.workOrder.folderName, isDirectory: true)
+            try require(
+                fileManager.fileExists(atPath: workOrderRoot.appendingPathComponent("改名目录").path),
+                "空文件夹也应能移动到别的栏目"
+            )
+
+            let emptyCustomer = try createLibraryCustomerFolder(named: "空客户目录")
+            try require(
+                libraryCustomerFolders().contains(emptyCustomer)
+                    && fileManager.fileExists(atPath: library.appendingPathComponent(emptyCustomer).path),
+                "客户文件夹应在库根目录创建并可列出"
+            )
+            try renameLibraryCustomerFolder(from: emptyCustomer, to: "空客户目录改名")
+            try require(
+                libraryCustomerFolders().contains("空客户目录改名")
+                    && !libraryCustomerFolders().contains(emptyCustomer),
+                "空客户文件夹应可重命名"
+            )
+
+            var refusedNonEmpty = false
+            do {
+                try deleteLibraryCustomerFolder("测试客户")
+            } catch {
+                refusedNonEmpty = true
+            }
+            try require(refusedNonEmpty, "含工单的客户文件夹不应从库管理里直接删除")
+
+            let renamedCustomers = jobs.filter { $0.customer == "测试客户" }
+            try renameLibraryCustomerFolder(from: "测试客户", to: "测试客户改名")
+            try require(
+                renamedCustomers.allSatisfy { original in
+                    jobs.first { $0.id == original.id }?.customer == "测试客户改名"
+                },
+                "重命名客户文件夹应同步更新其中每张工单的客户"
+            )
+            try require(
+                jobs.allSatisfy { job in
+                    if job.customer == "测试客户改名" {
+                        return job.relativePath.hasPrefix("测试客户改名/")
+                            && fileManager.fileExists(atPath: url(relativePath: job.relativePath, in: library).path)
+                    }
+                    return true
+                },
+                "重命名客户文件夹应同步更新工单的相对路径"
+            )
+            reload()
+            try require(
+                jobs.contains { $0.customer == "测试客户改名" },
+                "重命名后的客户文件夹应能被重新扫描到"
+            )
+        }
+
+        // 1.2：预检指纹 / 人工确认 / 客户审稿 / 字段合并 / DXF 尺寸 / 导入收据。
+        do {
+            // 1) 预检缓存键随规范、检查项与文件哈希变化，备注不参与。
+            let baseSpec = PrintSpec(iccName: "ISO Coated", tacLimit: 300, bleedMM: 3, minFontPT: 6, note: "a")
+            var changedSpec = baseSpec
+            changedSpec.tacLimit = 280
+            changedSpec.note = "b"
+            var fewerChecks = PreflightChecks.all
+            fewerChecks.bleed = false
+            var noteOnly = baseSpec
+            noteOnly.note = "仅改备注"
+            let fingerprintAsset = JobAsset(
+                id: UUID(),
+                slot: .incoming,
+                fileName: "a.pdf",
+                sha256: "abc123",
+                byteCount: 10,
+                addedAt: Date(),
+                isDuplicate: false,
+                duplicateOfJobID: nil,
+                duplicateOfAssetID: nil
+            )
+            let key1 = PDFPreflight.cacheKey(sha256: fingerprintAsset.sha256, spec: baseSpec, checks: .all)
+            let key2 = PDFPreflight.cacheKey(sha256: fingerprintAsset.sha256, spec: changedSpec, checks: .all)
+            let key3 = PDFPreflight.cacheKey(sha256: "different", spec: baseSpec, checks: .all)
+            let key4 = PDFPreflight.cacheKey(sha256: fingerprintAsset.sha256, spec: baseSpec, checks: .all)
+            let key5 = PDFPreflight.cacheKey(sha256: fingerprintAsset.sha256, spec: baseSpec, checks: fewerChecks)
+            let key6 = PDFPreflight.cacheKey(sha256: fingerprintAsset.sha256, spec: noteOnly, checks: .all)
+            try require(key1 != key2, "TAC 改变后预检缓存键应变化")
+            try require(key1 != key3, "不同文件哈希应使用不同缓存键")
+            try require(key1 == key4, "相同指纹应得到相同缓存键")
+            try require(key1 != key5, "检查项变化后预检缓存键应变化")
+            try require(key1 == key6, "仅改规范备注不应改变预检缓存键")
+
+            let specJob = try createJob(customer: "预检客户", orderNumber: "PF1", title: "规范变更", dueDate: nil)
+            let fakePDF = sources.appendingPathComponent("规范测试.pdf")
+            try Data("%PDF-1.4\n%%EOF\n".utf8).write(to: fakePDF)
+            let importedPDF = try importFile(
+                source: fakePDF,
+                jobID: specJob.id,
+                slot: .incoming,
+                markDuplicateOf: nil,
+                refresh: false
+            )
+            let beforeKey = preflightKey(for: importedPDF, customer: specJob.customer)
+            preflightCache[beforeKey] = [
+                PreflightIssue(severity: .warning, title: "占位", detail: "", rule: .rgb, pages: [1])
+            ]
+            updatePrintSpec(
+                PrintSpec(iccName: "Japan Color", tacLimit: 320, bleedMM: 3, minFontPT: 6),
+                for: specJob.customer
+            )
+            let afterKey = preflightKey(for: importedPDF, customer: specJob.customer)
+            try require(beforeKey != afterKey, "修改客户规范后缓存键应变化")
+            try require(preflightCache[beforeKey] == nil, "修改客户规范后旧缓存应失效")
+
+            // 2) 人工确认持久化到 job.json，重载后仍在，可取消。
+            try setPreflightConfirmation(
+                jobID: specJob.id,
+                assetID: importedPDF.id,
+                rule: .rgb,
+                confirmed: true,
+                note: "客户可接受"
+            )
+            let confirmationData = try Self.makeEncoder().encode(try requireJob(specJob.id))
+            let decodedConfirmation = try Self.makeDecoder().decode(Job.self, from: confirmationData)
+            try require(
+                decodedConfirmation.preflightConfirmations.contains {
+                    $0.assetID == importedPDF.id && $0.rule == "rgb" && $0.note == "客户可接受"
+                },
+                "人工确认应写入 job.json 并可解码"
+            )
+            reload()
+            try require(
+                preflightConfirmation(jobID: specJob.id, assetID: importedPDF.id, rule: .rgb) != nil,
+                "重新加载后人工确认应保留"
+            )
+            try setPreflightConfirmation(
+                jobID: specJob.id,
+                assetID: importedPDF.id,
+                rule: .rgb,
+                confirmed: false
+            )
+            try require(
+                preflightConfirmation(jobID: specJob.id, assetID: importedPDF.id, rule: .rgb) == nil,
+                "取消人工确认应删除记录"
+            )
+
+            // 3) 逐项预检清单报告与客户审稿闭环。
+            let reportIssue = PreflightIssue(
+                severity: .warning,
+                title: "含 RGB 对象",
+                detail: "第 1、2 页存在 DeviceRGB",
+                rule: .rgb,
+                pages: [1, 2],
+                evidence: "DeviceRGB"
+            )
+            let report = PreflightReport.build(
+                job: try requireJob(specJob.id),
+                spec: baseSpec,
+                checks: .all,
+                results: [(asset: importedPDF, issues: [reportIssue])]
+            )
+            try require(report.contains("第 1、2 页"), "预检报告应包含页码")
+            try require(report.contains("DeviceRGB") && report.contains("证据"), "预检报告应包含证据")
+            try require(report.contains("待确认"), "未确认的规则应在报告中标记待确认")
+            try require(report.contains("RGB 颜色"), "预检报告应包含规则名")
+
+            try setClientReview(jobID: specJob.id, status: .changesRequested, note: "请加深黑色")
+            reload()
+            let reviewed = try requireJob(specJob.id)
+            try require(
+                reviewed.clientReviewStatus == .changesRequested && reviewed.clientReviewNote == "请加深黑色",
+                "客户审稿状态应持久化到 job.json"
+            )
+            let communicationCount = reviewed.communications.count
+            try markReviewPackExported(jobID: specJob.id, fileName: "规范变更-审稿包.md")
+            let afterPack = try requireJob(specJob.id)
+            try require(afterPack.clientReviewStatus == .changesRequested, "已有回传状态时导出审稿包不应改回已发送")
+            try require(
+                afterPack.communications.count == communicationCount + 1
+                    && afterPack.communications.last?.note.contains("规范变更-审稿包.md") == true,
+                "导出审稿包应追加沟通记录"
+            )
+            let packText = ReviewPack.build(
+                job: afterPack,
+                spec: baseSpec,
+                checks: .all,
+                issuesByAsset: [importedPDF.id: [reportIssue]],
+                dxfByAsset: [:]
+            )
+            try require(
+                packText.contains("规范测试.pdf")
+                    && packText.contains("RGB 颜色")
+                    && packText.contains("请加深黑色"),
+                "审稿包应包含文件清单、预检结论与沟通记录"
+            )
+
+            // 4) 字段级保存冲突：未改字段保留库中最新值，同字段冲突以当前窗口为准并提示。
+            let mergeJob = try createJob(customer: "合并客户", orderNumber: "M1", title: "合并测试", dueDate: nil)
+            let mergeBase = try requireJob(mergeJob.id)
+            var otherWindow = mergeBase
+            otherWindow.note = "其他窗口的备注"
+            otherWindow = try save(otherWindow, basedOn: mergeBase)
+            try require(otherWindow.note == "其他窗口的备注", "基础保存应写入备注")
+            var thisWindow = mergeBase
+            thisWindow.quantity = "500"
+            thisWindow.title = "合并测试-改"
+            let mergedSaved = try save(thisWindow, basedOn: mergeBase)
+            try require(
+                mergedSaved.quantity == "500" && mergedSaved.title == "合并测试-改",
+                "本窗口改过的字段应保留"
+            )
+            try require(mergedSaved.note == "其他窗口的备注", "本窗口没改的字段应保留其他窗口的修改")
+            var conflictWindow = mergeBase
+            conflictWindow.note = "本窗口的备注"
+            let conflictSaved = try save(conflictWindow, basedOn: mergeBase)
+            try require(conflictSaved.note == "本窗口的备注", "同一字段冲突应以当前保存窗口为准")
+            try require(lastSaveNotice?.contains("备注") == true, "同字段冲突应提示字段名")
+            try require(
+                Job.conflictingFields(base: mergeBase, mine: conflictWindow, theirs: otherWindow).contains("备注"),
+                "应识别备注字段冲突"
+            )
+            lastSaveNotice = nil
+
+            // 5) DXF 摘要包含 $INSUNITS 与包围盒尺寸。
+            let dxfSource = sources.appendingPathComponent("尺寸刀线.dxf")
+            let dxfText = [
+                "0", "SECTION", "2", "HEADER",
+                "9", "$INSUNITS", "70", "4",
+                "0", "ENDSEC",
+                "0", "SECTION", "2", "ENTITIES",
+                "0", "LWPOLYLINE", "8", "刀线", "90", "4", "70", "1",
+                "10", "0.0", "20", "0.0",
+                "10", "100.0", "20", "0.0",
+                "10", "100.0", "20", "50.0",
+                "10", "0.0", "20", "50.0",
+                "0", "ENDSEC", "0", "EOF", ""
+            ].joined(separator: "\n")
+            try Data(dxfText.utf8).write(to: dxfSource)
+            let dxfClassification = IntakeClassifier.classify(
+                fileURL: dxfSource,
+                fileName: "尺寸刀线.dxf",
+                rules: .default
+            )
+            if let summary = dxfClassification.dxfSummary {
+                try require(summary.unitLabel == "毫米", "应解析 $INSUNITS=4 为毫米，实际 \(summary.unitLabel ?? "nil")")
+                try require(
+                    abs((summary.bounds?.width ?? 0) - 100) < 0.001
+                        && abs((summary.bounds?.height ?? 0) - 50) < 0.001,
+                    "DXF 包围盒应为 100 × 50，实际 \(summary.sizeSummary ?? "nil")"
+                )
+                try require(summary.sizeSummary == "100 × 50 毫米", "DXF 尺寸摘要应带单位，实际 \(summary.sizeSummary ?? "nil")")
+                try require(summary.closedContourCount == 1, "闭合多段线应计为 1 条封闭轮廓")
+                try require(summary.dieLineLayers.contains("刀线"), "应识别刀线图层")
+            } else {
+                throw SelfCheckFailure(message: "DXF 应解析出摘要")
+            }
+
+            // 6) 访达覆盖同名文件：resync 重算哈希并保留 asset id。
+            let resyncJob = try createJob(customer: "同步客户", orderNumber: "R1", title: "同名覆盖", dueDate: nil)
+            let overwriteSource = sources.appendingPathComponent("覆盖.txt")
+            try Data("first-version".utf8).write(to: overwriteSource)
+            let resyncAsset = try importFile(
+                source: overwriteSource,
+                jobID: resyncJob.id,
+                slot: .incoming,
+                markDuplicateOf: nil,
+                refresh: false
+            )
+            try require(resyncAsset.fileModifiedAt != nil, "导入时应记录文件修改时间")
+            guard let overwriteURL = storedItemURL(
+                job: try requireJob(resyncJob.id),
+                slot: .incoming,
+                relativePath: resyncAsset.fileName
+            ) else {
+                throw SelfCheckFailure(message: "应能定位入库后的文件")
+            }
+            try Data("second-version-longer-content".utf8).write(to: overwriteURL)
+            _ = resyncFromDisk()
+            let rehashed = try requireJob(resyncJob.id).assets.first { $0.id == resyncAsset.id }
+            try require(
+                rehashed != nil && rehashed?.sha256 != resyncAsset.sha256,
+                "同名文件内容变化后重新扫描应重算哈希并保留 asset id"
+            )
+
+            // 7) 导入收据：部分失败单独重试，已成功文件不重复放入。
+            let receiptJob = try createJob(customer: "收据客户", orderNumber: "I1", title: "失败重试", dueDate: nil)
+            let existingSource = sources.appendingPathComponent("收据已存在.txt")
+            try Data("old-content".utf8).write(to: existingSource)
+            _ = try importFile(
+                source: existingSource,
+                jobID: receiptJob.id,
+                slot: .incoming,
+                markDuplicateOf: nil,
+                refresh: false
+            )
+            let receiptDir = tempRoot.appendingPathComponent("receipt-src", isDirectory: true)
+            try fileManager.createDirectory(at: receiptDir, withIntermediateDirectories: true)
+            let fileA = receiptDir.appendingPathComponent("收据A.txt")
+            let fileB = receiptDir.appendingPathComponent("收据B.txt")
+            let conflictSource = receiptDir.appendingPathComponent("收据已存在.txt")
+            try Data("receipt-a".utf8).write(to: fileA)
+            try Data("receipt-b".utf8).write(to: fileB)
+            try Data("new-content".utf8).write(to: conflictSource)
+            let receiptSession = ImportSession()
+            _ = receiptSession.stage(
+                urls: [fileA, fileB, conflictSource],
+                preferredJobID: receiptJob.id,
+                preferredSlot: .incoming,
+                store: self
+            )
+            try require(receiptSession.items.count == 3, "确认单应列出三个文件，实际 \(receiptSession.items.count)")
+            if let conflictItem = receiptSession.items.first(where: { $0.relativePath == "收据已存在.txt" }) {
+                receiptSession.setSkipped(conflictItem.id, true)
+            }
+            try fileManager.removeItem(at: fileB)
+            try receiptSession.apply(store: self, newJob: nil)
+            try require(
+                receiptSession.items.contains {
+                    $0.relativePath == "收据B.txt" && $0.status.failureMessage != nil
+                },
+                "失败文件应在收据里标出原因"
+            )
+            try require(
+                !receiptSession.items.contains { $0.relativePath == "收据A.txt" },
+                "已放入的文件应离开待重试列表"
+            )
+            let receiptAfterFirst = try requireJob(receiptJob.id)
+            try require(
+                receiptAfterFirst.assets.contains { $0.fileName == "收据A.txt" }
+                    && !receiptAfterFirst.assets.contains { $0.fileName == "收据B.txt" },
+                "部分失败时成功文件应已入库"
+            )
+            try Data("receipt-b".utf8).write(to: fileB)
+            try receiptSession.apply(store: self, newJob: nil)
+            let receiptAfterRetry = try requireJob(receiptJob.id)
+            try require(
+                receiptAfterRetry.assets.filter { $0.fileName == "收据B.txt" }.count == 1,
+                "重试后失败文件应只放入一次"
+            )
+            try require(
+                receiptAfterRetry.assets.filter { $0.fileName == "收据A.txt" }.count == 1,
+                "重试不应重复放入已成功文件"
+            )
+            try require(receiptSession.items.isEmpty, "全部成功后收据应清空")
+        }
+
+        try IntakeClassifierSelfCheck.run()
     }
 
     private func makeEmptyTitleJob(order: String, folderName: String, like source: Job, library: URL) throws -> Job {
@@ -2739,7 +3597,7 @@ final class LibraryStore: ObservableObject {
         try data.write(to: folder.appendingPathComponent("job.json"), options: .atomic)
     }
 
-    private func jobFolderURL(_ job: Job) -> URL? {
+    func jobFolderURL(_ job: Job) -> URL? {
         guard let libraryURL else { return nil }
         return url(relativePath: job.relativePath, in: libraryURL)
     }
@@ -2945,6 +3803,10 @@ final class LibraryStore: ObservableObject {
            let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
             customStylesByBox = decoded
         }
+        if let data = defaults.data(forKey: Keys.hiddenStylesByBox),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            hiddenStylesByBox = decoded
+        }
         if let data = defaults.data(forKey: Keys.preflightChecks),
            let decoded = try? JSONDecoder().decode(PreflightChecks.self, from: data) {
             preflightChecks = decoded
@@ -2954,8 +3816,10 @@ final class LibraryStore: ObservableObject {
     func setPreflightChecks(_ checks: PreflightChecks) {
         preflightChecks = checks
         preflightCache.removeAll()
-        guard let data = try? JSONEncoder().encode(checks) else { return }
-        UserDefaults.standard.set(data, forKey: Keys.preflightChecks)
+        if let data = try? JSONEncoder().encode(checks) {
+            UserDefaults.standard.set(data, forKey: Keys.preflightChecks)
+        }
+        refreshPreflight()
     }
 
     private static func stringArray(_ raw: [String]?) -> [String] {
@@ -3070,6 +3934,71 @@ final class LibraryStore: ObservableObject {
         persistGroupFinishing()
     }
 
+    /// 删除分组里的后工序按钮：内置项隐藏（可恢复），自定义项从分组/自定义列表移除。
+    func removeFinishingOption(_ value: String, in group: String) {
+        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        if group == "自定义" {
+            customFinishing.removeAll { $0 == value }
+            UserDefaults.standard.set(customFinishing, forKey: Keys.customFinishing)
+            return
+        }
+        let builtin = ProcessPlan.finishingGroups.first { $0.name == group }?.options ?? []
+        if builtin.contains(value) {
+            hideFinishingOption(value)
+            return
+        }
+        removeCustomFinishing(value, from: group)
+    }
+
+    /// 改名分组里的后工序按钮；内置项改为「隐藏旧项 + 自定义新项」。成功返回新名称。
+    @discardableResult
+    func renameFinishingOption(_ old: String, to rawNew: String, in group: String) -> String? {
+        let new = rawNew.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = finishingOptions(in: group)
+        guard !new.isEmpty, new != old, visible.contains(old),
+              !visible.contains(where: { $0 != old && $0 == new }) else { return nil }
+        if group == "自定义" {
+            guard !ProcessPlan.finishingOptions.contains(new),
+                  let index = customFinishing.firstIndex(of: old) else { return nil }
+            customFinishing[index] = new
+            hiddenFinishingOptions.removeAll { $0 == new }
+            UserDefaults.standard.set(customFinishing, forKey: Keys.customFinishing)
+            persistHiddenFinishing()
+            return new
+        }
+        let builtinOptions = ProcessPlan.finishingGroups.first { $0.name == group }?.options ?? []
+        if builtinOptions.contains(old) {
+            if !hiddenFinishingOptions.contains(old) { hiddenFinishingOptions.append(old) }
+            hiddenFinishingOptions.removeAll { $0 == new }
+            var list = customFinishingByGroup[group] ?? []
+            if ProcessPlan.finishingOptions.contains(new) {
+                // 新名称本来就是内置项：恢复显示即可，不重复建自定义项。
+                list.removeAll { $0 == new }
+            } else if !list.contains(new) {
+                list.append(new)
+            }
+            if list.isEmpty { customFinishingByGroup.removeValue(forKey: group) }
+            else { customFinishingByGroup[group] = list }
+            persistHiddenFinishing()
+            persistGroupFinishing()
+            return new
+        }
+        var list = customFinishingByGroup[group] ?? []
+        guard let index = list.firstIndex(of: old) else { return nil }
+        if ProcessPlan.finishingOptions.contains(new) {
+            list.remove(at: index)
+            hiddenFinishingOptions.removeAll { $0 == new }
+            persistHiddenFinishing()
+        } else {
+            list[index] = new
+        }
+        if list.isEmpty { customFinishingByGroup.removeValue(forKey: group) }
+        else { customFinishingByGroup[group] = list }
+        persistGroupFinishing()
+        return new
+    }
+
     /// 隐藏不需要的选项（如「撒粉」）。自定义项会一并从自定义管理区移除。
     func hideFinishingOption(_ value: String) {
         guard !value.isEmpty else { return }
@@ -3095,17 +4024,28 @@ final class LibraryStore: ObservableObject {
         UserDefaults.standard.set(hiddenFinishingOptions, forKey: Keys.hiddenFinishingOptions)
     }
 
+    /// 分组实际展示项：内置（排除已移除）+ 该组自定义项，顺序稳定、去重。
     func styles(for boxType: String) -> [String] {
-        let builtin = ProcessPlan.styles(for: boxType)
-        let custom = customStylesByBox[boxType] ?? []
+        let hidden = Set(hiddenStylesByBox[boxType] ?? [])
+        let builtin = ProcessPlan.styles(for: boxType).filter { !hidden.contains($0) }
+        let custom = (customStylesByBox[boxType] ?? []).filter { !hidden.contains($0) }
         var seen = Set<String>()
         return (builtin + custom).filter { seen.insert($0).inserted }
     }
 
     func addCustomStyle(_ raw: String, for boxType: String) {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hidden = hiddenStylesByBox[boxType] ?? []
         guard !value.isEmpty, !boxType.isEmpty,
-              !ProcessPlan.styles(for: boxType).contains(value) else { return }
+              !ProcessPlan.styles(for: boxType).contains(value) || hidden.contains(value) else { return }
+        // 重新添加被移除的内置项时直接恢复，不重复加自定义项。
+        if hidden.contains(value) {
+            var nextHidden = hidden.filter { $0 != value }
+            if nextHidden.isEmpty { hiddenStylesByBox.removeValue(forKey: boxType) }
+            else { hiddenStylesByBox[boxType] = nextHidden }
+            persistHiddenStyles()
+            if ProcessPlan.styles(for: boxType).contains(value) { return }
+        }
         var list = customStylesByBox[boxType] ?? []
         if !list.contains(value) { list.append(value) }
         customStylesByBox[boxType] = list
@@ -3120,9 +4060,78 @@ final class LibraryStore: ObservableObject {
         persistCustomStyles()
     }
 
+    /// 删除子规格选项：内置项记录为已移除（可恢复），自定义项直接删掉。
+    func removeStyleOption(_ value: String, for boxType: String) {
+        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        if ProcessPlan.styles(for: boxType).contains(value) {
+            var hidden = hiddenStylesByBox[boxType] ?? []
+            if !hidden.contains(value) { hidden.append(value) }
+            hiddenStylesByBox[boxType] = hidden
+            persistHiddenStyles()
+        }
+        removeCustomStyle(value, for: boxType)
+    }
+
+    /// 改名子规格选项；内置项改为「移除旧项 + 新增自定义项」。成功返回新名称。
+    @discardableResult
+    func renameStyle(_ old: String, to rawNew: String, for boxType: String) -> String? {
+        let new = rawNew.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = styles(for: boxType)
+        guard !new.isEmpty, new != old, visible.contains(old),
+              !visible.contains(where: { $0 != old && $0 == new }) else { return nil }
+        let builtin = ProcessPlan.styles(for: boxType)
+        if builtin.contains(old) {
+            var hidden = hiddenStylesByBox[boxType] ?? []
+            if !hidden.contains(old) { hidden.append(old) }
+            hidden.removeAll { $0 == new }
+            if hidden.isEmpty { hiddenStylesByBox.removeValue(forKey: boxType) }
+            else { hiddenStylesByBox[boxType] = hidden }
+            var custom = customStylesByBox[boxType] ?? []
+            if !builtin.contains(new) && !custom.contains(new) { custom.append(new) }
+            if custom.isEmpty { customStylesByBox.removeValue(forKey: boxType) }
+            else { customStylesByBox[boxType] = custom }
+            persistHiddenStyles()
+            persistCustomStyles()
+        } else {
+            var custom = customStylesByBox[boxType] ?? []
+            if let index = custom.firstIndex(of: old) {
+                if builtin.contains(new) {
+                    // 改成另一个被隐藏的内置项：移除自定义旧名并恢复该内置项。
+                    custom.removeAll { $0 == new || $0 == old }
+                    var hidden = hiddenStylesByBox[boxType] ?? []
+                    hidden.removeAll { $0 == new }
+                    if hidden.isEmpty { hiddenStylesByBox.removeValue(forKey: boxType) }
+                    else { hiddenStylesByBox[boxType] = hidden }
+                    persistHiddenStyles()
+                } else {
+                    custom[index] = new
+                }
+                if custom.isEmpty { customStylesByBox.removeValue(forKey: boxType) }
+                else { customStylesByBox[boxType] = custom }
+                persistCustomStyles()
+            }
+        }
+        return new
+    }
+
+    /// 恢复被移除的内置子规格。
+    func unhideStyleOption(_ value: String, for boxType: String) {
+        guard var hidden = hiddenStylesByBox[boxType] else { return }
+        hidden.removeAll { $0 == value }
+        if hidden.isEmpty { hiddenStylesByBox.removeValue(forKey: boxType) }
+        else { hiddenStylesByBox[boxType] = hidden }
+        persistHiddenStyles()
+    }
+
     private func persistCustomStyles() {
         guard let data = try? JSONEncoder().encode(customStylesByBox) else { return }
         UserDefaults.standard.set(data, forKey: Keys.customStylesByBox)
+    }
+
+    private func persistHiddenStyles() {
+        guard let data = try? JSONEncoder().encode(hiddenStylesByBox) else { return }
+        UserDefaults.standard.set(data, forKey: Keys.hiddenStylesByBox)
     }
 
     private func saveBookmark(for url: URL) {

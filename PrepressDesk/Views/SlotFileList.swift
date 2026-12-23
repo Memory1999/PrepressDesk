@@ -15,6 +15,10 @@ struct SlotFileBrowser: NSViewRepresentable {
     var slotRoot: URL?
     var query: String = ""
     var typeFilter: String = ""
+    /// 目录结构发生显式变化（新建/改名/移动/删除/重扫）时由 store 递增。
+    /// 空文件夹没有 JobAsset，必须靠这个版本号触发刷新；普通的文本编辑、
+    /// 进度更新和预检回填不应导致目录重扫。
+    var directoryRevision: Int = 0
     var onMove: ([FileNode], Slot) -> Void
     var onDelete: ([FileNode]) -> Void
     var onRename: (FileNode, String) -> Void
@@ -265,6 +269,7 @@ final class FileBrowserCoordinator: NSObject, NSOutlineViewDataSource, NSOutline
     private var loadedJobID: UUID?
     private var loadedSlot: Slot?
     private var loadedSnapshot = ""
+    private var loadedDirectoryRevision: Int?
 
     init(parent: SlotFileBrowser) {
         self.parent = parent
@@ -274,12 +279,14 @@ final class FileBrowserCoordinator: NSObject, NSOutlineViewDataSource, NSOutline
         self.parent = parent
         let next = Self.snapshot(parent)
         let switching = loadedJobID != parent.job.id || loadedSlot != parent.slot
-        guard switching || next != loadedSnapshot else { return }
+        let directoryChanged = loadedDirectoryRevision != parent.directoryRevision
+        guard switching || next != loadedSnapshot || directoryChanged else { return }
         let expanded = switching ? Set<String>() : expandedPaths()
         let selected = switching ? Set<String>() : selectedPaths()
         loadedJobID = parent.job.id
         loadedSlot = parent.slot
         loadedSnapshot = next
+        loadedDirectoryRevision = parent.directoryRevision
         roots = FileTree.nodes(
             job: parent.filteredJob,
             slot: parent.slot,
@@ -303,9 +310,10 @@ final class FileBrowserCoordinator: NSObject, NSOutlineViewDataSource, NSOutline
             .map { "\($0.id.uuidString)|\($0.fileName)|\($0.isDuplicate)|\($0.slot.rawValue)" }
             .sorted()
             .joined(separator: "\n")
-        // New empty folders do not create assets, so the disk directory list is part of the snapshot.
+        // 这里只比较内存里的轻量状态。目录扫描由 makeNSView、真正的资产变化
+        // 或 directoryRevision 触发，不能放在每次 updateNSView 都会执行的路径里。
         return parent.job.relativePath + "\n" + parent.query + "\n" + parent.typeFilter
-            + "\n" + assets + "\n" + FileTree.directorySignature(parent.slotRoot)
+            + "\n" + assets
     }
 
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {

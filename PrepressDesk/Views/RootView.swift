@@ -5,6 +5,7 @@ struct RootView: View {
     @Environment(\.openWindow) private var openWindow
     @StateObject private var importSession = ImportSession()
     @State private var showingNewJob = false
+    @State private var showingLibraryManager = false
     @State private var detailTargeted = false
     @State private var sidebarTargeted = false
     @State private var jobPendingDeletion: UUID?
@@ -83,6 +84,15 @@ struct RootView: View {
                     store.chooseLibrary()
                 }
             }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showingLibraryManager = true
+                } label: {
+                    Label("库管理", systemImage: "folder.badge.gearshape")
+                }
+                .help("管理库里的客户文件夹和工单")
+                .disabled(store.libraryURL == nil)
+            }
         }
         .onChange(of: store.newJobRequest) { _, _ in
             if store.libraryURL != nil {
@@ -93,7 +103,6 @@ struct RootView: View {
             searchFocused = true
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            store.objectWillChange.send()
             Task { await store.resyncFromDiskInBackground() }
             store.refreshPreflight()
         }
@@ -105,6 +114,10 @@ struct RootView: View {
         }
         .sheet(isPresented: $showingNewJob) {
             NewJobSheet()
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $showingLibraryManager) {
+            LibraryManagerView()
                 .environmentObject(store)
         }
     }
@@ -628,15 +641,26 @@ struct RootView: View {
         return job.gapSummary
     }
 
-    private static func listDate(_ date: Date) -> String {
+    /// 侧栏每一行都会用到日期。复用两个只读 formatter，避免每次重绘都新建
+    /// DateFormatter（工单多或输入搜索时，这个开销会直接吃掉滚动流畅度）。
+    private static let thisYearDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
-        if Calendar.current.component(.year, from: date) == Calendar.current.component(.year, from: Date()) {
-            formatter.dateFormat = "M月d日"
-        } else {
-            formatter.dateFormat = "yyyy年M月d日"
-        }
-        return formatter.string(from: date)
+        formatter.dateFormat = "M月d日"
+        return formatter
+    }()
+
+    private static let otherYearDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy年M月d日"
+        return formatter
+    }()
+
+    private static func listDate(_ date: Date) -> String {
+        let sameYear = Calendar.current.component(.year, from: date)
+            == Calendar.current.component(.year, from: Date())
+        return (sameYear ? thisYearDateFormatter : otherYearDateFormatter).string(from: date)
     }
 
     private func setCompleted(_ id: UUID, completed: Bool) {

@@ -46,6 +46,7 @@ struct JobMapView: View {
     @State private var specTask: Task<Void, Never>?
     @State private var fileQuery = ""
     @State private var fileTypeFilter = ""
+    @State private var editorBase: Job?
     @FocusState private var focusedField: EditorField?
     private let branches: [MapBranch] = [
         .slot(.incoming),
@@ -76,6 +77,12 @@ struct JobMapView: View {
             editorJobID = current
             loadEditor()
             applyReveal(resetToIncoming: switched)
+            if switched {
+                // 栏目内搜索属于上一张工单；不要带到下一单造成“文件凭空消失”的错觉。
+                fileQuery = ""
+                fileTypeFilter = ""
+                store.clearSaveNotice()
+            }
         }
         .onChange(of: store.reveal) { _, _ in
             applyReveal(resetToIncoming: false)
@@ -147,6 +154,15 @@ struct JobMapView: View {
                     .lineLimit(3)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if let notice = store.lastSaveNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider()
@@ -422,13 +438,10 @@ struct JobMapView: View {
     private func filePane(_ job: Job) -> some View {
         switch selectedBranch {
         case .slot(.process):
-            VStack(spacing: 0) {
-                ProcessPane(jobID: job.id)
-                    .environmentObject(store)
-                    .frame(maxHeight: 280)
-                Divider()
+            ProcessFileSplit(job: job) {
                 slotPane(.process, job: job)
             }
+            .environmentObject(store)
         case .slot(let slot):
             slotPane(slot, job: job)
         case .preflight:
@@ -451,31 +464,37 @@ struct JobMapView: View {
             } else if slot == .dieLine && job.waiveDieLine {
                 waiverLine("不需要刀线")
             }
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("在当前栏目搜索文件名", text: $fileQuery)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 260)
-                Picker("类型", selection: $fileTypeFilter) {
-                    Text("全部类型").tag("")
-                    ForEach(["pdf", "ai", "psd", "cdr", "eps", "jpg", "jpeg", "png", "docx", "xlsx", "zip", "7z", "rar"], id: \.self) { ext in
-                        Text(ext.uppercased()).tag(ext)
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(width: 118)
-                if !fileQuery.isEmpty || !fileTypeFilter.isEmpty {
-                    Button("清除") {
-                        fileQuery = ""
-                        fileTypeFilter = ""
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                }
-                Spacer(minLength: 0)
+            if slot == .dieLine {
+                DieLineSummaryBar(job: job, assets: assets)
+                    .environmentObject(store)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            if slot != .process || !assets.isEmpty || !fileQuery.isEmpty || !fileTypeFilter.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("在当前栏目搜索文件名", text: $fileQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 260)
+                    Picker("类型", selection: $fileTypeFilter) {
+                        Text("全部类型").tag("")
+                        ForEach(["pdf", "ai", "psd", "cdr", "eps", "jpg", "jpeg", "png", "docx", "xlsx", "zip", "7z", "rar"], id: \.self) { ext in
+                            Text(ext.uppercased()).tag(ext)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .frame(width: 118)
+                    if !fileQuery.isEmpty || !fileTypeFilter.isEmpty {
+                        Button("清除") {
+                            fileQuery = ""
+                            fileTypeFilter = ""
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+            }
 
             ZStack {
                 SlotFileBrowser(
@@ -487,6 +506,7 @@ struct JobMapView: View {
                     slotRoot: store.slotRootURL(job: job, slot: slot),
                     query: fileQuery,
                     typeFilter: fileTypeFilter,
+                    directoryRevision: store.directoryRevision,
                     onMove: { nodes, destination in
                         moveNodes(nodes, from: slot, to: destination)
                     },
@@ -842,7 +862,7 @@ struct JobMapView: View {
                 }
             }
         }
-        guard !ids.isEmpty else { return }
+        guard !ids.isEmpty || !folders.isEmpty else { return }
         pendingRemoval = PendingRemoval(assetIDs: Array(ids), folders: folders, slot: slot)
     }
 
@@ -864,6 +884,7 @@ struct JobMapView: View {
 
     private func loadEditor() {
         guard let job = store.jobs.first(where: { $0.id == jobID }) else { return }
+        editorBase = job
         customer = job.customer
         orderNumber = job.orderNumber
         title = job.title
@@ -912,7 +933,19 @@ struct JobMapView: View {
         job.note = note
         job.dueDate = due
         do {
-            try store.save(job)
+            let saved = try store.save(job, basedOn: editorBase)
+            let base = editorBase
+            editorBase = saved
+            // 别的窗口改过、本窗口没动的字段，回填到编辑区避免下次保存时显示旧值。
+            if let base {
+                if quantity == base.quantity, saved.quantity != self.quantity { self.quantity = saved.quantity }
+                if material == base.material, saved.material != self.material { self.material = saved.material }
+                if note == base.note, saved.note != self.note { self.note = saved.note }
+                if sameDay(due, base.dueDate), !sameDay(saved.dueDate, self.dueDate) {
+                    hasDueDate = saved.dueDate != nil
+                    self.dueDate = saved.dueDate ?? Date()
+                }
+            }
             actionError = nil
         } catch {
             actionError = error.localizedDescription
@@ -940,10 +973,12 @@ struct JobMapView: View {
         job.orderNumber = order
         job.title = title
         do {
-            try store.save(job)
+            let saved = try store.save(job, basedOn: editorBase)
+            editorBase = saved
+            self.customer = saved.customer
+            self.orderNumber = saved.orderNumber
+            self.title = saved.title
             actionError = nil
-            if self.customer != customer { self.customer = customer }
-            if orderNumber != order { orderNumber = order }
         } catch {
             actionError = error.localizedDescription
             // Roll the fields back so the UI never shows a name that was not saved.
@@ -1058,5 +1093,117 @@ struct JobMapView: View {
         case .process: return "slider.horizontal.3"
         case .output: return "printer"
         }
+    }
+}
+
+/// 工艺方案占主要空间。下面的工艺文件区按文件多少自适应高度，也可以拖动调节。
+private struct ProcessFileSplit<Files: View>: View {
+    let job: Job
+    @ViewBuilder var files: () -> Files
+    @EnvironmentObject private var store: LibraryStore
+
+    /// 0 表示跟随文件数量自动调节。用户拖过之后记住高度。
+    @AppStorage("prepress.processFilePaneHeight") private var storedHeight = 0.0
+    @State private var dragOrigin: CGFloat?
+
+    private var fileCount: Int {
+        job.assets.filter { $0.slot == .process }.count
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let maxHeight = max(64, geo.size.height - 220)
+            let height = clamped(resolvedHeight, max: maxHeight)
+            VStack(spacing: 0) {
+                ProcessPane(jobID: job.id)
+                    .environmentObject(store)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                handle(current: height, maxHeight: maxHeight)
+                files()
+                    .frame(height: height)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    private var resolvedHeight: CGFloat {
+        storedHeight > 1 ? CGFloat(storedHeight) : adaptiveHeight
+    }
+
+    /// 没有文件时只留一条投放区。有文件时按行数增高，最多露出大约八行。
+    private var adaptiveHeight: CGFloat {
+        if fileCount == 0 { return 72 }
+        let rows = min(fileCount, 8)
+        return 86 + CGFloat(rows) * 24
+    }
+
+    private func clamped(_ value: CGFloat, max maxHeight: CGFloat) -> CGFloat {
+        min(max(value, 56), maxHeight)
+    }
+
+    private func handle(current: CGFloat, maxHeight: CGFloat) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(fileCount == 0 ? "工艺文件" : "工艺文件 · \(fileCount)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Button("缩小") {
+                storedHeight = Double(clamped(current - 48, max: maxHeight))
+            }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .help("缩小工艺文件区")
+            Button("放大") {
+                storedHeight = Double(clamped(current + 48, max: maxHeight))
+            }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .help("放大工艺文件区")
+            if storedHeight > 1 {
+                Button("自动") {
+                    storedHeight = 0
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .help("恢复按文件数量自动调节高度")
+            } else {
+                Text("高度随文件自动调节，可拖动")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .separatorColor).opacity(0.35))
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                NSCursor.resizeUpDown.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1)
+                .onChanged { value in
+                    let origin = dragOrigin ?? current
+                    if dragOrigin == nil { dragOrigin = origin }
+                    let next = clamped(origin - value.translation.height, max: maxHeight)
+                    storedHeight = Double(next)
+                }
+                .onEnded { _ in
+                    dragOrigin = nil
+                }
+        )
+        .onTapGesture(count: 2) {
+            storedHeight = 0
+        }
+        .help("向上拖动放大工艺文件区，向下拖动缩小。双击恢复自动高度。")
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("调节工艺文件区高度")
     }
 }
